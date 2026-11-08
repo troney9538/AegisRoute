@@ -1,0 +1,49 @@
+# AegisRoute build artifacts
+build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# Compiled binaries and objects
+*.o
+*.obj
+*.a
+*.so
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*~
+
+# Runtime data
+*.log
+*.pid
+*.pcap
+*.pcapng
+
+# Cryptographic secrets
+*.key
+*.pem
+*.p12
+*.pfx
+secrets/
+keys/
+
+# Environment files
+.env
+.env.*
+
+# OS metadata
+.DS_Store
+Thumbs.db
