@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 
 #include <arpa/inet.h>
@@ -17,8 +19,8 @@
 
 namespace {
 
-constexpr std::string_view server_address{"127.0.0.1"};
-constexpr int server_port{7000};
+constexpr std::string_view default_server_address{"127.0.0.1"};
+constexpr int default_server_port{7000};
 
 bool send_all(
     const int socket_fd,
@@ -57,9 +59,34 @@ bool send_all(
 
 } // namespace
 
-int main()
+int main(int argc, char* argv[])
 {
     using namespace aegis::protocol;
+
+    const std::string_view server_address =
+        argc >= 2
+            ? std::string_view{argv[1]}
+            : default_server_address;
+
+    int server_port = default_server_port;
+
+    if (argc >= 3) {
+        try {
+            server_port = std::stoi(argv[2]);
+
+            if (server_port < 1 || server_port > 65535) {
+                throw std::out_of_range{"port"};
+            }
+        }
+        catch (const std::exception&) {
+            std::cerr
+                << "Invalid port: "
+                << argv[2]
+                << '\n';
+
+            return EXIT_FAILURE;
+        }
+    }
 
     constexpr std::string_view test_message{
         "AEGISROUTE TEST MESSAGE 001"

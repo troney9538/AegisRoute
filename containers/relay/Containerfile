@@ -1,0 +1,44 @@
+# AegisRoute relay container
+# Multi-stage build: compile in builder, run minimal relay in runtime image.
+
+FROM fedora:45 AS builder
+
+RUN dnf -y install \
+        gcc-c++ \
+        cmake \
+    && dnf clean all
+
+WORKDIR /src
+
+COPY CMakeLists.txt /src/CMakeLists.txt
+COPY cpp /src/cpp
+
+RUN cmake \
+        -S /src \
+        -B /src/build \
+        -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /src/build --target aegis-relay
+
+FROM fedora:45 AS runtime
+
+RUN dnf -y upgrade \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+RUN useradd \
+        --system \
+        --uid 10001 \
+        --no-create-home \
+        --shell /sbin/nologin \
+        aegis
+
+COPY --from=builder \
+    /src/build/cpp/relay/aegis-relay \
+    /usr/local/bin/aegis-relay
+
+USER aegis
+
+EXPOSE 7000/tcp
+
+ENTRYPOINT ["/usr/local/bin/aegis-relay"]
+CMD ["7000"]
