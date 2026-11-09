@@ -11,6 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -21,30 +24,72 @@
 namespace {
 
 constexpr int default_port{7000};
+constexpr std::string_view default_relay_id{"UNASSIGNED"};
 
-int parse_port(int argc, char* argv[])
+struct RelayConfig
 {
-    if (argc < 2) {
-        return default_port;
+    int listen_port{default_port};
+    std::string relay_id{default_relay_id};
+};
+
+[[nodiscard]] RelayConfig parse_config(
+    const int argc,
+    char* argv[])
+{
+    RelayConfig config{};
+
+    if (argc >= 2) {
+        try {
+            config.listen_port = std::stoi(argv[1]);
+
+            if (config.listen_port < 1 ||
+                config.listen_port > 65535) {
+
+                throw std::out_of_range{"port"};
+            }
+        }
+        catch (const std::exception&) {
+            std::cerr
+                << "Invalid port: "
+                << argv[1]
+                << '\n';
+
+            std::exit(EXIT_FAILURE);
+        }
     }
 
-    try {
-        const int port = std::stoi(argv[1]);
+    for (int index = 2; index < argc; ++index) {
+        const std::string_view argument{argv[index]};
 
-        if (port < 1 || port > 65535) {
-            throw std::out_of_range{"port"};
+        if (argument == "--relay-id") {
+            if (index + 1 >= argc) {
+                std::cerr
+                    << "--relay-id requires a value\n";
+
+                std::exit(EXIT_FAILURE);
+            }
+
+            config.relay_id = argv[++index];
+
+            if (config.relay_id.empty()) {
+                std::cerr
+                    << "Relay ID cannot be empty\n";
+
+                std::exit(EXIT_FAILURE);
+            }
+
+            continue;
         }
 
-        return port;
-    }
-    catch (const std::exception&) {
         std::cerr
-            << "Invalid port: "
-            << argv[1]
+            << "Unknown argument: "
+            << argument
             << '\n';
 
         std::exit(EXIT_FAILURE);
     }
+
+    return config;
 }
 
 bool receive_exact(
@@ -212,12 +257,16 @@ int main(int argc, char* argv[])
 {
     using namespace aegis::protocol;
 
-    const int port = parse_port(argc, argv);
+    const RelayConfig config =
+        parse_config(argc, argv);
 
     std::cout
         << aegis::common::project_name
         << " relay "
         << aegis::common::project_version
+        << '\n'
+        << "Relay ID: "
+        << config.relay_id
         << '\n';
 
     const int listen_fd =
@@ -254,7 +303,11 @@ int main(int argc, char* argv[])
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port =
-        htons(static_cast<std::uint16_t>(port));
+        htons(
+            static_cast<std::uint16_t>(
+                config.listen_port
+            )
+        );
 
     if (::bind(
             listen_fd,
@@ -282,7 +335,7 @@ int main(int argc, char* argv[])
 
     std::cout
         << "Listening on 0.0.0.0:"
-        << port
+        << config.listen_port
         << '\n'
         << "Waiting for AegisRoute cell..."
         << std::endl;
