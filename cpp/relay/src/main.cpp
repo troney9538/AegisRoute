@@ -182,9 +182,140 @@ bool receive_exact(
     return true;
 }
 
+bool send_all(
+    const int socket_fd,
+    const std::uint8_t* buffer,
+    const std::size_t size)
+{
+    std::size_t total_sent{0};
+
+    while (total_sent < size) {
+        const ssize_t sent =
+            ::send(
+                socket_fd,
+                buffer + total_sent,
+                size - total_sent,
+                0
+            );
+
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return false;
+        }
+
+        if (sent == 0) {
+            return false;
+        }
+
+        total_sent +=
+            static_cast<std::size_t>(sent);
+    }
+
+    return true;
+}
+
+bool forward_cell(
+    const RelayConfig& config,
+    const std::vector<std::uint8_t>& wire_cell)
+{
+    if (!config.has_next_hop()) {
+        return true;
+    }
+
+    const int forward_fd =
+        ::socket(AF_INET, SOCK_STREAM, 0);
+
+    if (forward_fd < 0) {
+        std::cerr
+            << "Forwarding failed: socket(): "
+            << std::strerror(errno)
+            << '\n';
+
+        return false;
+    }
+
+    sockaddr_in next_hop{};
+    next_hop.sin_family = AF_INET;
+    next_hop.sin_port =
+        htons(
+            static_cast<std::uint16_t>(
+                config.next_hop_port
+            )
+        );
+
+    const int conversion =
+        ::inet_pton(
+            AF_INET,
+            config.next_hop_address.c_str(),
+            &next_hop.sin_addr
+        );
+
+    if (conversion != 1) {
+        std::cerr
+            << "Forwarding failed: invalid IPv4 next hop "
+            << config.next_hop_address
+            << '\n';
+
+        ::close(forward_fd);
+        return false;
+    }
+
+    if (::connect(
+            forward_fd,
+            reinterpret_cast<const sockaddr*>(&next_hop),
+            sizeof(next_hop)) < 0) {
+
+        std::cerr
+            << "Forwarding failed: cannot connect to "
+            << config.next_hop_address
+            << ':'
+            << config.next_hop_port
+            << ": "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(forward_fd);
+        return false;
+    }
+
+    const bool sent =
+        send_all(
+            forward_fd,
+            wire_cell.data(),
+            wire_cell.size()
+        );
+
+    if (!sent) {
+        std::cerr
+            << "Forwarding failed: send to "
+            << config.next_hop_address
+            << ':'
+            << config.next_hop_port
+            << '\n';
+
+        ::close(forward_fd);
+        return false;
+    }
+
+    ::close(forward_fd);
+
+    std::cout
+        << "Cell forwarded to "
+        << config.next_hop_address
+        << ':'
+        << config.next_hop_port
+        << '\n';
+
+    return true;
+}
+
 bool process_connection(
     const int connection_fd,
-    const sockaddr_in& peer_address)
+    const sockaddr_in& peer_address,
+    const RelayConfig& config)
 {
     using namespace aegis::protocol;
 
@@ -302,6 +433,22 @@ bool process_connection(
         << cell.payload.size()
         << '\n'
         << "Cell validation: PASS\n";
+
+    if (config.has_next_hop()) {
+        if (!forward_cell(config, wire_cell)) {
+            std::cerr
+                << "Cell forwarding: FAILED\n";
+
+            return false;
+        }
+
+        std::cout
+            << "Cell forwarding: PASS\n";
+    }
+    else {
+        std::cout
+            << "Terminal relay: cell accepted locally\n";
+    }
 
     return true;
 }
@@ -436,7 +583,8 @@ int main(int argc, char* argv[])
         const bool success =
             process_connection(
                 connection_fd,
-                peer_address
+                peer_address,
+                config
             );
 
         ::close(connection_fd);
