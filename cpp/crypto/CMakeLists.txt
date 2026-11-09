@@ -4,6 +4,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_library(aegis-crypto
     src/chacha20_poly1305.cpp
+    src/x25519.cpp
 )
 
 add_library(AegisRoute::Crypto ALIAS aegis-crypto)
@@ -28,6 +29,15 @@ add_executable(aegis-chacha20-poly1305-test
 )
 
 target_link_libraries(aegis-chacha20-poly1305-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-x25519-test
+    tests/x25519_test.cpp
+)
+
+target_link_libraries(aegis-x25519-test
     PRIVATE
         AegisRoute::Crypto
 )
