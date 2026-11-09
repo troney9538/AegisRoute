@@ -82,6 +82,130 @@ bool receive_exact(
     return true;
 }
 
+bool process_connection(
+    const int connection_fd,
+    const sockaddr_in& peer_address)
+{
+    using namespace aegis::protocol;
+
+    char peer_ip[INET_ADDRSTRLEN]{};
+
+    const char* converted =
+        ::inet_ntop(
+            AF_INET,
+            &peer_address.sin_addr,
+            peer_ip,
+            sizeof(peer_ip)
+        );
+
+    std::cout << "Connection accepted from ";
+
+    if (converted != nullptr) {
+        std::cout << peer_ip;
+    }
+    else {
+        std::cout << "<unknown>";
+    }
+
+    std::cout
+        << ':'
+        << ntohs(peer_address.sin_port)
+        << '\n';
+
+    std::array<std::uint8_t, header_size> header_bytes{};
+
+    if (!receive_exact(
+            connection_fd,
+            header_bytes.data(),
+            header_bytes.size())) {
+
+        std::cerr
+            << "Connection rejected: incomplete AegisRoute header\n";
+
+        return false;
+    }
+
+    CellHeader decoded_header{};
+
+    if (!deserialize_header(
+            header_bytes,
+            decoded_header)) {
+
+        std::cerr
+            << "Connection rejected: header deserialization failed\n";
+
+        return false;
+    }
+
+    const ValidationResult validation =
+        validate_header(decoded_header);
+
+    if (!validation.valid()) {
+        std::cerr
+            << "Connection rejected: header validation failed\n";
+
+        return false;
+    }
+
+    std::vector<std::uint8_t> wire_cell{};
+    wire_cell.reserve(
+        header_size + decoded_header.payload_length
+    );
+
+    wire_cell.insert(
+        wire_cell.end(),
+        header_bytes.begin(),
+        header_bytes.end()
+    );
+
+    if (decoded_header.payload_length > 0) {
+        const std::size_t old_size =
+            wire_cell.size();
+
+        wire_cell.resize(
+            old_size + decoded_header.payload_length
+        );
+
+        if (!receive_exact(
+                connection_fd,
+                wire_cell.data() + old_size,
+                decoded_header.payload_length)) {
+
+            std::cerr
+                << "Connection rejected: incomplete AegisRoute payload\n";
+
+            return false;
+        }
+    }
+
+    Cell cell{};
+
+    const CellParseResult parse_result =
+        deserialize_cell(wire_cell, cell);
+
+    if (!parse_result.success()) {
+        std::cerr
+            << "Connection rejected: cell parsing failed\n";
+
+        return false;
+    }
+
+    std::cout
+        << "AegisRoute cell received\n"
+        << "Circuit ID: "
+        << cell.header.circuit_id
+        << '\n'
+        << "Sequence: "
+        << cell.header.sequence_number
+        << '\n'
+        << "Payload length: "
+        << cell.payload.size()
+        << '\n'
+        << "Cell validation: PASS\n";
+
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -163,159 +287,46 @@ int main(int argc, char* argv[])
         << "Waiting for AegisRoute cell..."
         << std::endl;
 
-    sockaddr_in peer_address{};
-    socklen_t peer_length{sizeof(peer_address)};
+    while (true) {
+        sockaddr_in peer_address{};
+        socklen_t peer_length{sizeof(peer_address)};
 
-    const int connection_fd =
-        ::accept(
-            listen_fd,
-            reinterpret_cast<sockaddr*>(&peer_address),
-            &peer_length
-        );
+        const int connection_fd =
+            ::accept(
+                listen_fd,
+                reinterpret_cast<sockaddr*>(&peer_address),
+                &peer_length
+            );
 
-    if (connection_fd < 0) {
-        std::cerr
-            << "accept() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    char peer_ip[INET_ADDRSTRLEN]{};
-
-    const char* converted =
-        ::inet_ntop(
-            AF_INET,
-            &peer_address.sin_addr,
-            peer_ip,
-            sizeof(peer_ip)
-        );
-
-    std::cout << "Connection accepted from ";
-
-    if (converted != nullptr) {
-        std::cout << peer_ip;
-    }
-    else {
-        std::cout << "<unknown>";
-    }
-
-    std::cout
-        << ':'
-        << ntohs(peer_address.sin_port)
-        << '\n';
-
-    // Receive exactly the fixed-size AegisRoute header first.
-    std::array<std::uint8_t, header_size> header_bytes{};
-
-    if (!receive_exact(
-            connection_fd,
-            header_bytes.data(),
-            header_bytes.size())) {
-
-        std::cerr
-            << "Failed to receive complete AegisRoute header\n";
-
-        ::close(connection_fd);
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    CellHeader decoded_header{};
-
-    if (!deserialize_header(
-            header_bytes,
-            decoded_header)) {
-
-        std::cerr
-            << "Header deserialization failed\n";
-
-        ::close(connection_fd);
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    const ValidationResult validation =
-        validate_header(decoded_header);
-
-    if (!validation.valid()) {
-        std::cerr
-            << "Header validation failed\n";
-
-        ::close(connection_fd);
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    // Validation above guarantees payload_length is within
-    // the AegisRoute protocol maximum before allocation.
-    std::vector<std::uint8_t> wire_cell{};
-    wire_cell.reserve(
-        header_size + decoded_header.payload_length
-    );
-
-    wire_cell.insert(
-        wire_cell.end(),
-        header_bytes.begin(),
-        header_bytes.end()
-    );
-
-    if (decoded_header.payload_length > 0) {
-        const std::size_t old_size =
-            wire_cell.size();
-
-        wire_cell.resize(
-            old_size + decoded_header.payload_length
-        );
-
-        if (!receive_exact(
-                connection_fd,
-                wire_cell.data() + old_size,
-                decoded_header.payload_length)) {
+        if (connection_fd < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
 
             std::cerr
-                << "Failed to receive complete AegisRoute payload\n";
+                << "accept() failed: "
+                << std::strerror(errno)
+                << '\n';
 
-            ::close(connection_fd);
             ::close(listen_fd);
             return EXIT_FAILURE;
         }
-    }
 
-    Cell cell{};
-
-    const CellParseResult parse_result =
-        deserialize_cell(wire_cell, cell);
-
-    if (!parse_result.success()) {
-        std::cerr
-            << "Cell parsing failed\n";
+        const bool success =
+            process_connection(
+                connection_fd,
+                peer_address
+            );
 
         ::close(connection_fd);
-        ::close(listen_fd);
-        return EXIT_FAILURE;
+
+        if (!success) {
+            std::cerr
+                << "Connection closed without terminating relay\n";
+        }
+
+        std::cout
+            << "Waiting for next AegisRoute cell..."
+            << std::endl;
     }
-
-    std::cout
-        << "AegisRoute cell received\n"
-        << "Circuit ID: "
-        << cell.header.circuit_id
-        << '\n'
-        << "Sequence: "
-        << cell.header.sequence_number
-        << '\n'
-        << "Payload length: "
-        << cell.payload.size()
-        << '\n'
-        << "Cell validation: PASS\n";
-
-    ::close(connection_fd);
-    ::close(listen_fd);
-
-    std::cout
-        << "Relay shutdown cleanly\n";
-
-    return EXIT_SUCCESS;
 }
