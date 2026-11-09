@@ -2,6 +2,7 @@ add_library(
     aegis-protocol
     src/serialization.cpp
     src/validation.cpp
+    src/cell_serialization.cpp
 )
 
 target_include_directories(
@@ -64,6 +65,17 @@ add_executable(
 
 target_link_libraries(
     aegis-cell-test
+    PRIVATE
+        AegisRoute::Protocol
+)
+
+add_executable(
+    aegis-cell-serialization-test
+    tests/cell_serialization_test.cpp
+)
+
+target_link_libraries(
+    aegis-cell-serialization-test
     PRIVATE
         AegisRoute::Protocol
 )
