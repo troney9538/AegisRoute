@@ -265,6 +265,80 @@ int main()
 
     std::cout << "Trailing-byte parse passed\n";
 
+    // 6. Unsupported protocol version.
+    SerializedCell invalid_version = bytes;
+    invalid_version[4] = 0xFF;
+
+    Cell version_sentinel{};
+    version_sentinel.header.circuit_id = 7777;
+
+    const CellParseResult invalid_version_result =
+        deserialize_cell(
+            invalid_version,
+            version_sentinel
+        );
+
+    assert(!invalid_version_result.success());
+    assert(
+        invalid_version_result.error ==
+        CellParseError::invalid_header
+    );
+    assert(invalid_version_result.bytes_consumed == 0);
+    assert(version_sentinel.header.circuit_id == 7777);
+
+    std::cout << "Unsupported version rejection passed\n";
+
+    // 7. Unknown message type.
+    SerializedCell invalid_type = bytes;
+    invalid_type[5] = 0xFF;
+
+    Cell type_sentinel{};
+    type_sentinel.header.circuit_id = 6666;
+
+    const CellParseResult invalid_type_result =
+        deserialize_cell(
+            invalid_type,
+            type_sentinel
+        );
+
+    assert(!invalid_type_result.success());
+    assert(
+        invalid_type_result.error ==
+        CellParseError::invalid_header
+    );
+    assert(invalid_type_result.bytes_consumed == 0);
+    assert(type_sentinel.header.circuit_id == 6666);
+
+    std::cout << "Unknown message type rejection passed\n";
+
+    // 8. Header declares a payload larger than the
+    // protocol maximum: 65537 = 0x00010001.
+    SerializedCell oversized_declared = bytes;
+
+    oversized_declared[24] = 0x00;
+    oversized_declared[25] = 0x01;
+    oversized_declared[26] = 0x00;
+    oversized_declared[27] = 0x01;
+
+    Cell oversized_sentinel{};
+    oversized_sentinel.header.circuit_id = 5555;
+
+    const CellParseResult oversized_declared_result =
+        deserialize_cell(
+            oversized_declared,
+            oversized_sentinel
+        );
+
+    assert(!oversized_declared_result.success());
+    assert(
+        oversized_declared_result.error ==
+        CellParseError::invalid_header
+    );
+    assert(oversized_declared_result.bytes_consumed == 0);
+    assert(oversized_sentinel.header.circuit_id == 5555);
+
+    std::cout << "Oversized declared payload rejection passed\n";
+
     std::cout << "All cell parser tests passed\n";
 
     return 0;
