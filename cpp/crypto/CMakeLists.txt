@@ -61,3 +61,12 @@ target_link_libraries(aegis-hop-key-test
     PRIVATE
         AegisRoute::Crypto
 )
+
+add_executable(aegis-hop-crypto-test
+    tests/hop_crypto_test.cpp
+)
+
+target_link_libraries(aegis-hop-crypto-test
+    PRIVATE
+        AegisRoute::Crypto
+)
