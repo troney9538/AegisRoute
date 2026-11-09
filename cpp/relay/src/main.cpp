@@ -1,0 +1,321 @@
+#include <aegis/common/version.hpp>
+#include <aegis/protocol/cell.hpp>
+#include <aegis/protocol/cell_serialization.hpp>
+#include <aegis/protocol/constants.hpp>
+#include <aegis/protocol/serialization.hpp>
+#include <aegis/protocol/validation.hpp>
+
+#include <array>
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <vector>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace {
+
+constexpr int default_port{7000};
+
+int parse_port(int argc, char* argv[])
+{
+    if (argc < 2) {
+        return default_port;
+    }
+
+    try {
+        const int port = std::stoi(argv[1]);
+
+        if (port < 1 || port > 65535) {
+            throw std::out_of_range{"port"};
+        }
+
+        return port;
+    }
+    catch (const std::exception&) {
+        std::cerr
+            << "Invalid port: "
+            << argv[1]
+            << '\n';
+
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+bool receive_exact(
+    const int socket_fd,
+    std::uint8_t* buffer,
+    const std::size_t size)
+{
+    std::size_t total_received{0};
+
+    while (total_received < size) {
+        const ssize_t received =
+            ::recv(
+                socket_fd,
+                buffer + total_received,
+                size - total_received,
+                0
+            );
+
+        if (received < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return false;
+        }
+
+        if (received == 0) {
+            return false;
+        }
+
+        total_received +=
+            static_cast<std::size_t>(received);
+    }
+
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    using namespace aegis::protocol;
+
+    const int port = parse_port(argc, argv);
+
+    std::cout
+        << aegis::common::project_name
+        << " relay "
+        << aegis::common::project_version
+        << '\n';
+
+    const int listen_fd =
+        ::socket(AF_INET, SOCK_STREAM, 0);
+
+    if (listen_fd < 0) {
+        std::cerr
+            << "socket() failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        return EXIT_FAILURE;
+    }
+
+    int reuse_address{1};
+
+    if (::setsockopt(
+            listen_fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            &reuse_address,
+            sizeof(reuse_address)) < 0) {
+
+        std::cerr
+            << "setsockopt() failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port =
+        htons(static_cast<std::uint16_t>(port));
+
+    if (::bind(
+            listen_fd,
+            reinterpret_cast<sockaddr*>(&address),
+            sizeof(address)) < 0) {
+
+        std::cerr
+            << "bind() failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    if (::listen(listen_fd, 16) < 0) {
+        std::cerr
+            << "listen() failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    std::cout
+        << "Listening on 0.0.0.0:"
+        << port
+        << '\n'
+        << "Waiting for AegisRoute cell..."
+        << std::endl;
+
+    sockaddr_in peer_address{};
+    socklen_t peer_length{sizeof(peer_address)};
+
+    const int connection_fd =
+        ::accept(
+            listen_fd,
+            reinterpret_cast<sockaddr*>(&peer_address),
+            &peer_length
+        );
+
+    if (connection_fd < 0) {
+        std::cerr
+            << "accept() failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    char peer_ip[INET_ADDRSTRLEN]{};
+
+    const char* converted =
+        ::inet_ntop(
+            AF_INET,
+            &peer_address.sin_addr,
+            peer_ip,
+            sizeof(peer_ip)
+        );
+
+    std::cout << "Connection accepted from ";
+
+    if (converted != nullptr) {
+        std::cout << peer_ip;
+    }
+    else {
+        std::cout << "<unknown>";
+    }
+
+    std::cout
+        << ':'
+        << ntohs(peer_address.sin_port)
+        << '\n';
+
+    // Receive exactly the fixed-size AegisRoute header first.
+    std::array<std::uint8_t, header_size> header_bytes{};
+
+    if (!receive_exact(
+            connection_fd,
+            header_bytes.data(),
+            header_bytes.size())) {
+
+        std::cerr
+            << "Failed to receive complete AegisRoute header\n";
+
+        ::close(connection_fd);
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    CellHeader decoded_header{};
+
+    if (!deserialize_header(
+            header_bytes,
+            decoded_header)) {
+
+        std::cerr
+            << "Header deserialization failed\n";
+
+        ::close(connection_fd);
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    const ValidationResult validation =
+        validate_header(decoded_header);
+
+    if (!validation.valid()) {
+        std::cerr
+            << "Header validation failed\n";
+
+        ::close(connection_fd);
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    // Validation above guarantees payload_length is within
+    // the AegisRoute protocol maximum before allocation.
+    std::vector<std::uint8_t> wire_cell{};
+    wire_cell.reserve(
+        header_size + decoded_header.payload_length
+    );
+
+    wire_cell.insert(
+        wire_cell.end(),
+        header_bytes.begin(),
+        header_bytes.end()
+    );
+
+    if (decoded_header.payload_length > 0) {
+        const std::size_t old_size =
+            wire_cell.size();
+
+        wire_cell.resize(
+            old_size + decoded_header.payload_length
+        );
+
+        if (!receive_exact(
+                connection_fd,
+                wire_cell.data() + old_size,
+                decoded_header.payload_length)) {
+
+            std::cerr
+                << "Failed to receive complete AegisRoute payload\n";
+
+            ::close(connection_fd);
+            ::close(listen_fd);
+            return EXIT_FAILURE;
+        }
+    }
+
+    Cell cell{};
+
+    const CellParseResult parse_result =
+        deserialize_cell(wire_cell, cell);
+
+    if (!parse_result.success()) {
+        std::cerr
+            << "Cell parsing failed\n";
+
+        ::close(connection_fd);
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
+
+    std::cout
+        << "AegisRoute cell received\n"
+        << "Circuit ID: "
+        << cell.header.circuit_id
+        << '\n'
+        << "Sequence: "
+        << cell.header.sequence_number
+        << '\n'
+        << "Payload length: "
+        << cell.payload.size()
+        << '\n'
+        << "Cell validation: PASS\n";
+
+    ::close(connection_fd);
+    ::close(listen_fd);
+
+    std::cout
+        << "Relay shutdown cleanly\n";
+
+    return EXIT_SUCCESS;
+}
