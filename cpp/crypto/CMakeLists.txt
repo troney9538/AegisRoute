@@ -6,6 +6,7 @@ add_library(aegis-crypto
     src/chacha20_poly1305.cpp
     src/hkdf_sha256.cpp
     src/hop_key.cpp
+    src/onion_layer.cpp
     src/x25519.cpp
 )
 
@@ -67,6 +68,24 @@ add_executable(aegis-hop-crypto-test
 )
 
 target_link_libraries(aegis-hop-crypto-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-onion-layer-test
+    tests/onion_layer_test.cpp
+)
+
+target_link_libraries(aegis-onion-layer-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-three-hop-onion-test
+    tests/three_hop_onion_test.cpp
+)
+
+target_link_libraries(aegis-three-hop-onion-test
     PRIVATE
         AegisRoute::Crypto
 )
