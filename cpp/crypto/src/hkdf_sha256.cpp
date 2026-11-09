@@ -61,31 +61,45 @@ bool hkdf_sha256_derive_key(
 
     char digest_name[] = "SHA256";
 
-    OSSL_PARAM params[] = {
+    std::array<OSSL_PARAM, 5> params{};
+    std::size_t parameter_count{0};
+
+    params[parameter_count++] =
         OSSL_PARAM_construct_utf8_string(
             OSSL_KDF_PARAM_DIGEST,
             digest_name,
             0
-        ),
+        );
+
+    params[parameter_count++] =
         OSSL_PARAM_construct_octet_string(
             OSSL_KDF_PARAM_KEY,
             const_cast<std::uint8_t*>(
                 input_key_material.data()
             ),
             input_key_material.size()
-        ),
-        OSSL_PARAM_construct_octet_string(
-            OSSL_KDF_PARAM_SALT,
-            const_cast<std::uint8_t*>(salt.data()),
-            salt.size()
-        ),
-        OSSL_PARAM_construct_octet_string(
-            OSSL_KDF_PARAM_INFO,
-            const_cast<std::uint8_t*>(info.data()),
-            info.size()
-        ),
-        OSSL_PARAM_construct_end()
-    };
+        );
+
+    if (!salt.empty()) {
+        params[parameter_count++] =
+            OSSL_PARAM_construct_octet_string(
+                OSSL_KDF_PARAM_SALT,
+                const_cast<std::uint8_t*>(salt.data()),
+                salt.size()
+            );
+    }
+
+    if (!info.empty()) {
+        params[parameter_count++] =
+            OSSL_PARAM_construct_octet_string(
+                OSSL_KDF_PARAM_INFO,
+                const_cast<std::uint8_t*>(info.data()),
+                info.size()
+            );
+    }
+
+    params[parameter_count] =
+        OSSL_PARAM_construct_end();
 
     HkdfSha256Key candidate{};
 
@@ -93,7 +107,7 @@ bool hkdf_sha256_derive_key(
             context.get(),
             candidate.data(),
             candidate.size(),
-            params
+            params.data()
         ) != 1) {
         return false;
     }
