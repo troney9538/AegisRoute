@@ -1,0 +1,33 @@
+# AegisRoute cryptographic primitives
+
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
+add_library(aegis-crypto
+    src/chacha20_poly1305.cpp
+)
+
+add_library(AegisRoute::Crypto ALIAS aegis-crypto)
+
+target_compile_features(aegis-crypto
+    PUBLIC
+        cxx_std_23
+)
+
+target_include_directories(aegis-crypto
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(aegis-crypto
+    PUBLIC
+        OpenSSL::Crypto
+)
+
+add_executable(aegis-chacha20-poly1305-test
+    tests/chacha20_poly1305_test.cpp
+)
+
+target_link_libraries(aegis-chacha20-poly1305-test
+    PRIVATE
+        AegisRoute::Crypto
+)
