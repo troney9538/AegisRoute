@@ -1,20 +1,24 @@
-add_library(aegis-protocol INTERFACE)
+add_library(
+    aegis-protocol
+    src/serialization.cpp
+    src/validation.cpp
+)
 
 target_include_directories(
     aegis-protocol
-    INTERFACE
+    PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_link_libraries(
     aegis-protocol
-    INTERFACE
+    PUBLIC
         AegisRoute::Common
 )
 
 target_compile_features(
     aegis-protocol
-    INTERFACE
+    PUBLIC
         cxx_std_23
 )
 
@@ -27,6 +31,28 @@ add_executable(
 
 target_link_libraries(
     aegis-cell-header-test
+    PRIVATE
+        AegisRoute::Protocol
+)
+
+add_executable(
+    aegis-serialization-test
+    tests/serialization_test.cpp
+)
+
+target_link_libraries(
+    aegis-serialization-test
+    PRIVATE
+        AegisRoute::Protocol
+)
+
+add_executable(
+    aegis-validation-test
+    tests/validation_test.cpp
+)
+
+target_link_libraries(
+    aegis-validation-test
     PRIVATE
         AegisRoute::Protocol
 )
