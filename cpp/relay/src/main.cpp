@@ -30,6 +30,13 @@ struct RelayConfig
 {
     int listen_port{default_port};
     std::string relay_id{default_relay_id};
+    std::string next_hop_address{};
+    int next_hop_port{0};
+
+    [[nodiscard]] bool has_next_hop() const noexcept
+    {
+        return !next_hop_address.empty();
+    }
 };
 
 [[nodiscard]] RelayConfig parse_config(
@@ -74,6 +81,54 @@ struct RelayConfig
             if (config.relay_id.empty()) {
                 std::cerr
                     << "Relay ID cannot be empty\n";
+
+                std::exit(EXIT_FAILURE);
+            }
+
+            continue;
+        }
+
+        if (argument == "--next-hop") {
+            if (index + 1 >= argc) {
+                std::cerr
+                    << "--next-hop requires ADDRESS:PORT\n";
+
+                std::exit(EXIT_FAILURE);
+            }
+
+            const std::string value{argv[++index]};
+            const std::size_t separator = value.rfind(':');
+
+            if (separator == std::string::npos ||
+                separator == 0 ||
+                separator + 1 >= value.size()) {
+
+                std::cerr
+                    << "Invalid next hop: "
+                    << value
+                    << '\n';
+
+                std::exit(EXIT_FAILURE);
+            }
+
+            config.next_hop_address =
+                value.substr(0, separator);
+
+            try {
+                config.next_hop_port =
+                    std::stoi(value.substr(separator + 1));
+
+                if (config.next_hop_port < 1 ||
+                    config.next_hop_port > 65535) {
+
+                    throw std::out_of_range{"next-hop port"};
+                }
+            }
+            catch (const std::exception&) {
+                std::cerr
+                    << "Invalid next-hop port: "
+                    << value
+                    << '\n';
 
                 std::exit(EXIT_FAILURE);
             }
@@ -268,6 +323,19 @@ int main(int argc, char* argv[])
         << "Relay ID: "
         << config.relay_id
         << '\n';
+
+    if (config.has_next_hop()) {
+        std::cout
+            << "Next hop: "
+            << config.next_hop_address
+            << ':'
+            << config.next_hop_port
+            << '\n';
+    }
+    else {
+        std::cout
+            << "Next hop: NONE\n";
+    }
 
     const int listen_fd =
         ::socket(AF_INET, SOCK_STREAM, 0);
