@@ -56,3 +56,14 @@ target_link_libraries(
     PRIVATE
         AegisRoute::Protocol
 )
+
+add_executable(
+    aegis-cell-test
+    tests/cell_test.cpp
+)
+
+target_link_libraries(
+    aegis-cell-test
+    PRIVATE
+        AegisRoute::Protocol
+)
