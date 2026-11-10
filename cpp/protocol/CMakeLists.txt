@@ -3,6 +3,7 @@ add_library(
     src/serialization.cpp
     src/validation.cpp
     src/cell_serialization.cpp
+    src/circuit_handshake.cpp
 )
 
 target_include_directories(
@@ -76,6 +77,17 @@ add_executable(
 
 target_link_libraries(
     aegis-cell-serialization-test
+    PRIVATE
+        AegisRoute::Protocol
+)
+
+add_executable(
+    aegis-circuit-handshake-test
+    tests/circuit_handshake_test.cpp
+)
+
+target_link_libraries(
+    aegis-circuit-handshake-test
     PRIVATE
         AegisRoute::Protocol
 )
