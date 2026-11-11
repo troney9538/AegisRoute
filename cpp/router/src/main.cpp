@@ -517,6 +517,12 @@ bool process_connection(
 
 int main(int argc, char* argv[])
 {
+    /*
+     * Router telemetry must be visible immediately when stdout is
+     * connected to a container logging backend rather than a TTY.
+     * unitbuf flushes std::cout after each output operation.
+     */
+    std::cout << std::unitbuf;
     RouterConfig config{};
 
     if (!parse_arguments(argc, argv, config)) {

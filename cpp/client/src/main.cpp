@@ -528,6 +528,92 @@ int main(int argc, char* argv[])
     aegis::common::CircuitId
         circuit_id{42};
 
+    /*
+     * Focused multi-domain transport integration test:
+     *
+     * Client
+     *   -> Router-A (Domain A)
+     *   -> Router-B (A-B transport / Domain B)
+     *   -> B1
+     *
+     * The routers transport the CIRCUIT_CREATE and
+     * CIRCUIT_CREATED cells without participating in
+     * X25519/HKDF key establishment.
+     */
+    if ((argc == 2 || argc == 3) &&
+        std::string_view{argv[1]} == "--ab-test") {
+
+        if (argc == 3) {
+            try {
+                const std::string value{argv[2]};
+                std::size_t consumed{0};
+
+                const unsigned long long parsed =
+                    std::stoull(value, &consumed, 10);
+
+                if (consumed != value.size() || parsed == 0) {
+                    throw std::invalid_argument{
+                        "invalid circuit ID"
+                    };
+                }
+
+                circuit_id =
+                    static_cast<aegis::common::CircuitId>(
+                        parsed);
+            }
+            catch (const std::exception&) {
+                std::cerr
+                    << "Invalid circuit ID: "
+                    << argv[2]
+                    << '\n';
+
+                return EXIT_FAILURE;
+            }
+        }
+
+        const RelayEndpoint b1{
+            "10.60.20.10",
+            7000,
+            "B1"
+        };
+
+        constexpr aegis::common::SequenceNumber
+            ab_handshake_sequence{1};
+
+        aegis::crypto::HopKey key_b1{};
+
+        std::cout
+            << aegis::common::project_name
+            << " client "
+            << aegis::common::project_version
+            << '\n'
+            << "A-B multi-domain handshake test\n"
+            << "Logical relay: B1\n"
+            << "Ingress: Router-A at 10.60.20.10:7000\n"
+            << "Circuit ID: "
+            << circuit_id
+            << '\n';
+
+        if (!establish_hop(
+                b1,
+                circuit_id,
+                ab_handshake_sequence,
+                key_b1)) {
+
+            std::cerr
+                << "A-B multi-domain B1 handshake failed\n";
+
+            return EXIT_FAILURE;
+        }
+
+        std::cout
+            << "A-B multi-domain B1 handshake: PASS\n"
+            << "Independent B1 hop key established through "
+               "Router-A and Router-B\n";
+
+        return EXIT_SUCCESS;
+    }
+
     constexpr aegis::common::SequenceNumber
         handshake_sequence{1};
 
