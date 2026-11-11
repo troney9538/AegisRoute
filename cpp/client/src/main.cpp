@@ -525,7 +525,7 @@ bool send_relay_data(
 
 int main(int argc, char* argv[])
 {
-    constexpr aegis::common::CircuitId
+    aegis::common::CircuitId
         circuit_id{42};
 
     constexpr aegis::common::SequenceNumber
@@ -552,7 +552,7 @@ int main(int argc, char* argv[])
         "A3"
     };
 
-    if (argc == 2) {
+    if (argc == 2 || argc == 3) {
         const std::string_view mode{argv[1]};
 
         if (mode == "--container") {
@@ -565,20 +565,68 @@ int main(int argc, char* argv[])
             a3.address = "10.60.20.13";
             a3.port = 7000;
         }
+        else if (mode == "--router-test") {
+            /*
+             * Engineering integration mode:
+             *
+             * Client -> Router-Test -> A1 -> A2 -> A3
+             *
+             * A1 circuit establishment and RELAY_DATA enter
+             * through the keyless application-layer router.
+             * A2/A3 circuit establishment remains direct for
+             * this intermediate integration test.
+             */
+            a1.address = "127.0.0.1";
+            a1.port = 7201;
+
+            a2.address = "10.60.20.12";
+            a2.port = 7000;
+
+            a3.address = "10.60.20.13";
+            a3.port = 7000;
+        }
         else {
             std::cerr
                 << "Usage: "
                 << argv[0]
-                << " [--container]\n";
+                << " [--container|--router-test] [circuit-id]\n";
 
             return EXIT_FAILURE;
+        }
+
+        if (argc == 3) {
+            try {
+                const std::string value{argv[2]};
+                std::size_t consumed{0};
+
+                const unsigned long long parsed =
+                    std::stoull(value, &consumed, 10);
+
+                if (consumed != value.size() || parsed == 0) {
+                    throw std::invalid_argument{
+                        "invalid circuit ID"
+                    };
+                }
+
+                circuit_id =
+                    static_cast<aegis::common::CircuitId>(
+                        parsed);
+            }
+            catch (const std::exception&) {
+                std::cerr
+                    << "Invalid circuit ID: "
+                    << argv[2]
+                    << '\n';
+
+                return EXIT_FAILURE;
+            }
         }
     }
     else if (argc != 1) {
         std::cerr
             << "Usage: "
             << argv[0]
-            << " [--container]\n";
+            << " [--container|--router-test]\n";
 
         return EXIT_FAILURE;
     }
