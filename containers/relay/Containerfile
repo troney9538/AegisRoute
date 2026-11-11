@@ -6,6 +6,7 @@ FROM fedora:45 AS builder
 RUN dnf -y install \
         gcc-c++ \
         cmake \
+        openssl-devel \
     && dnf clean all
 
 WORKDIR /src

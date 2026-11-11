@@ -523,7 +523,7 @@ bool send_relay_data(
     return sent;
 }
 
-int main()
+int main(int argc, char* argv[])
 {
     constexpr aegis::common::CircuitId
         circuit_id{42};
@@ -534,23 +534,54 @@ int main()
     constexpr aegis::common::SequenceNumber
         data_sequence{2};
 
-    constexpr RelayEndpoint a1{
+    RelayEndpoint a1{
         "127.0.0.1",
         7101,
         "A1"
     };
 
-    constexpr RelayEndpoint a2{
+    RelayEndpoint a2{
         "127.0.0.1",
         7102,
         "A2"
     };
 
-    constexpr RelayEndpoint a3{
+    RelayEndpoint a3{
         "127.0.0.1",
         7103,
         "A3"
     };
+
+    if (argc == 2) {
+        const std::string_view mode{argv[1]};
+
+        if (mode == "--container") {
+            a1.address = "10.60.20.11";
+            a1.port = 7000;
+
+            a2.address = "10.60.20.12";
+            a2.port = 7000;
+
+            a3.address = "10.60.20.13";
+            a3.port = 7000;
+        }
+        else {
+            std::cerr
+                << "Usage: "
+                << argv[0]
+                << " [--container]\n";
+
+            return EXIT_FAILURE;
+        }
+    }
+    else if (argc != 1) {
+        std::cerr
+            << "Usage: "
+            << argv[0]
+            << " [--container]\n";
+
+        return EXIT_FAILURE;
+    }
 
     std::cout
         << aegis::common::project_name
