@@ -659,8 +659,48 @@ bool process_connection(
             << '\n';
 
         if (config.has_next_hop()) {
+            /*
+             * This relay has authenticated and removed exactly
+             * its own onion layer. The resulting plaintext is
+             * the serialized OnionLayer intended for the next
+             * relay.
+             *
+             * Preserve circuit and sequence metadata, replace
+             * only the payload, then serialize a fresh wire cell.
+             */
+            Cell forwarded_cell{};
+            forwarded_cell.header.message_type =
+                MessageType::relay_data;
+            forwarded_cell.header.circuit_id =
+                cell.header.circuit_id;
+            forwarded_cell.header.sequence_number =
+                cell.header.sequence_number;
+            forwarded_cell.payload =
+                std::move(plaintext);
+
+            const CellSerializeResult forwarded_result =
+                serialize_cell(forwarded_cell);
+
+            if (!forwarded_result.success()) {
+                std::cerr
+                    << "RELAY_DATA forwarding rejected: "
+                    << "inner cell serialization failed\n";
+
+                return false;
+            }
+
+            if (!forward_cell(
+                    config,
+                    forwarded_result.bytes)) {
+
+                std::cerr
+                    << "RELAY_DATA forwarding: FAILED\n";
+
+                return false;
+            }
+
             std::cout
-                << "Inner payload ready for next-hop forwarding\n";
+                << "Inner onion layer forwarded\n";
         }
         else {
             const std::string recovered(

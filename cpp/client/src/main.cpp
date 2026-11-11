@@ -181,59 +181,98 @@ bool receive_cell(
 
 } // namespace
 
-int main(int argc, char* argv[])
+struct RelayEndpoint
+{
+    std::string_view address{};
+    int port{0};
+    std::string_view relay_id{};
+};
+
+[[nodiscard]]
+bool connect_to_endpoint(
+    const RelayEndpoint& endpoint,
+    int& socket_fd)
+{
+    socket_fd =
+        ::socket(AF_INET, SOCK_STREAM, 0);
+
+    if (socket_fd < 0) {
+        std::cerr
+            << "socket() failed for "
+            << endpoint.relay_id
+            << ": "
+            << std::strerror(errno)
+            << '\n';
+
+        return false;
+    }
+
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port =
+        htons(
+            static_cast<std::uint16_t>(
+                endpoint.port
+            )
+        );
+
+    if (::inet_pton(
+            AF_INET,
+            endpoint.address.data(),
+            &address.sin_addr) != 1) {
+
+        std::cerr
+            << "Invalid address for "
+            << endpoint.relay_id
+            << '\n';
+
+        ::close(socket_fd);
+        socket_fd = -1;
+        return false;
+    }
+
+    if (::connect(
+            socket_fd,
+            reinterpret_cast<sockaddr*>(
+                &address
+            ),
+            sizeof(address)) < 0) {
+
+        std::cerr
+            << "Connection to "
+            << endpoint.relay_id
+            << " failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(socket_fd);
+        socket_fd = -1;
+        return false;
+    }
+
+    return true;
+}
+
+[[nodiscard]]
+bool establish_hop(
+    const RelayEndpoint& endpoint,
+    const aegis::common::CircuitId circuit_id,
+    const aegis::common::SequenceNumber sequence,
+    aegis::crypto::HopKey& hop_key)
 {
     using namespace aegis::protocol;
 
-    const std::string_view server_address =
-        argc >= 2
-            ? std::string_view{argv[1]}
-            : default_server_address;
-
-    int server_port = default_server_port;
-
-    if (argc >= 3) {
-        try {
-            server_port = std::stoi(argv[2]);
-
-            if (server_port < 1 ||
-                server_port > 65535) {
-
-                throw std::out_of_range{"port"};
-            }
-        }
-        catch (const std::exception&) {
-            std::cerr
-                << "Invalid port: "
-                << argv[2]
-                << '\n';
-
-            return EXIT_FAILURE;
-        }
-    }
-
-    const std::string_view relay_id =
-        argc >= 4
-            ? std::string_view{argv[3]}
-            : default_relay_id;
-
-    if (relay_id.empty()) {
-        std::cerr << "Relay ID cannot be empty\n";
-        return EXIT_FAILURE;
-    }
-
-    constexpr aegis::common::CircuitId circuit_id{42};
-    constexpr aegis::common::SequenceNumber sequence{1};
-
-    aegis::crypto::X25519KeyPair client_key_pair{};
+    aegis::crypto::X25519KeyPair
+        client_key_pair{};
 
     if (!aegis::crypto::x25519_generate_key_pair(
             client_key_pair)) {
 
         std::cerr
-            << "Client X25519 key generation failed\n";
+            << endpoint.relay_id
+            << ": client X25519 key generation failed\n";
 
-        return EXIT_FAILURE;
+        return false;
     }
 
     CircuitCreatePayload create_payload{};
@@ -263,77 +302,31 @@ int main(int argc, char* argv[])
 
     if (!request_result.success()) {
         std::cerr
-            << "CIRCUIT_CREATE serialization failed\n";
+            << endpoint.relay_id
+            << ": CIRCUIT_CREATE serialization failed\n";
 
-        return EXIT_FAILURE;
+        return false;
+    }
+
+    int socket_fd{-1};
+
+    if (!connect_to_endpoint(
+            endpoint,
+            socket_fd)) {
+
+        return false;
     }
 
     std::cout
-        << aegis::common::project_name
-        << " client "
-        << aegis::common::project_version
-        << '\n'
-        << "Target relay: "
-        << relay_id
-        << '\n'
-        << "Circuit ID: "
+        << "Establishing circuit "
         << circuit_id
-        << '\n'
-        << "Ephemeral X25519 keypair generated\n"
-        << "Connecting to "
-        << server_address
+        << " with "
+        << endpoint.relay_id
+        << " at "
+        << endpoint.address
         << ':'
-        << server_port
+        << endpoint.port
         << '\n';
-
-    const int socket_fd =
-        ::socket(AF_INET, SOCK_STREAM, 0);
-
-    if (socket_fd < 0) {
-        std::cerr
-            << "socket() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        return EXIT_FAILURE;
-    }
-
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port =
-        htons(
-            static_cast<std::uint16_t>(
-                server_port
-            )
-        );
-
-    if (::inet_pton(
-            AF_INET,
-            server_address.data(),
-            &address.sin_addr) != 1) {
-
-        std::cerr << "Invalid server address\n";
-        ::close(socket_fd);
-        return EXIT_FAILURE;
-    }
-
-    if (::connect(
-            socket_fd,
-            reinterpret_cast<sockaddr*>(&address),
-            sizeof(address)) < 0) {
-
-        std::cerr
-            << "connect() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(socket_fd);
-        return EXIT_FAILURE;
-    }
-
-    std::cout
-        << "Connected\n"
-        << "Sending CIRCUIT_CREATE\n";
 
     if (!send_all(
             socket_fd,
@@ -341,12 +334,11 @@ int main(int argc, char* argv[])
             request_result.bytes.size())) {
 
         std::cerr
-            << "Failed to send CIRCUIT_CREATE: "
-            << std::strerror(errno)
-            << '\n';
+            << endpoint.relay_id
+            << ": failed to send CIRCUIT_CREATE\n";
 
         ::close(socket_fd);
-        return EXIT_FAILURE;
+        return false;
     }
 
     Cell response{};
@@ -356,10 +348,11 @@ int main(int argc, char* argv[])
             response)) {
 
         std::cerr
-            << "Failed to receive valid CIRCUIT_CREATED\n";
+            << endpoint.relay_id
+            << ": failed to receive CIRCUIT_CREATED\n";
 
         ::close(socket_fd);
-        return EXIT_FAILURE;
+        return false;
     }
 
     ::close(socket_fd);
@@ -368,23 +361,30 @@ int main(int argc, char* argv[])
         MessageType::circuit_created) {
 
         std::cerr
-            << "Unexpected response message type\n";
+            << endpoint.relay_id
+            << ": unexpected response type\n";
 
-        return EXIT_FAILURE;
+        return false;
     }
 
-    if (response.header.circuit_id != circuit_id) {
-        std::cerr
-            << "CIRCUIT_CREATED circuit ID mismatch\n";
+    if (response.header.circuit_id !=
+        circuit_id) {
 
-        return EXIT_FAILURE;
+        std::cerr
+            << endpoint.relay_id
+            << ": circuit ID mismatch\n";
+
+        return false;
     }
 
-    if (response.header.sequence_number != sequence) {
-        std::cerr
-            << "CIRCUIT_CREATED sequence mismatch\n";
+    if (response.header.sequence_number !=
+        sequence) {
 
-        return EXIT_FAILURE;
+        std::cerr
+            << endpoint.relay_id
+            << ": handshake sequence mismatch\n";
+
+        return false;
     }
 
     CircuitCreatedPayload created_payload{};
@@ -394,63 +394,60 @@ int main(int argc, char* argv[])
             created_payload)) {
 
         std::cerr
-            << "Invalid CIRCUIT_CREATED payload\n";
+            << endpoint.relay_id
+            << ": invalid CIRCUIT_CREATED payload\n";
 
-        return EXIT_FAILURE;
+        return false;
     }
 
-    aegis::crypto::HopKey hop_key{};
+    aegis::crypto::HopKey candidate_key{};
 
     if (!aegis::crypto::derive_hop_key(
             client_key_pair.private_key,
             created_payload.relay_public_key,
             circuit_id,
-            relay_id,
-            hop_key)) {
+            endpoint.relay_id,
+            candidate_key)) {
 
         std::cerr
-            << "Client hop-key derivation failed\n";
+            << endpoint.relay_id
+            << ": hop-key derivation failed\n";
 
-        return EXIT_FAILURE;
+        return false;
     }
 
+    hop_key = candidate_key;
+
     std::cout
-        << "CIRCUIT_CREATED received\n"
-        << "Relay public key accepted\n"
-        << "Per-hop session key derived locally\n"
-        << "Circuit "
-        << circuit_id
-        << " established with relay "
-        << relay_id
-        << '\n';
+        << endpoint.relay_id
+        << ": CIRCUIT_CREATED accepted\n"
+        << endpoint.relay_id
+        << ": independent hop key established\n";
 
-    constexpr aegis::common::SequenceNumber
-        data_sequence{2};
+    return true;
+}
 
-    constexpr std::string_view test_message{
-        "AEGISROUTE TEST MESSAGE 001"
-    };
-
+[[nodiscard]]
+bool build_onion_layer(
+    const aegis::crypto::HopKey& hop_key,
+    const std::string_view relay_id,
+    const aegis::common::CircuitId circuit_id,
+    const aegis::common::SequenceNumber sequence,
+    const std::span<const std::uint8_t> plaintext,
+    aegis::crypto::SerializedOnionLayer& serialized)
+{
     const auto nonce =
         aegis::crypto::make_cell_nonce(
-            data_sequence
+            sequence
         );
 
     const auto aad =
         aegis::crypto::make_cell_aad(
             aegis::protocol::version,
             circuit_id,
-            data_sequence,
+            sequence,
             relay_id
         );
-
-    const std::span<const std::uint8_t>
-        plaintext{
-            reinterpret_cast<const std::uint8_t*>(
-                test_message.data()
-            ),
-            test_message.size()
-        };
 
     aegis::crypto::OnionLayer layer{};
 
@@ -461,127 +458,246 @@ int main(int argc, char* argv[])
             aad,
             layer)) {
 
+        return false;
+    }
+
+    return aegis::crypto::serialize_onion_layer(
+        layer,
+        serialized
+    );
+}
+
+[[nodiscard]]
+bool send_relay_data(
+    const RelayEndpoint& entry,
+    const aegis::common::CircuitId circuit_id,
+    const aegis::common::SequenceNumber sequence,
+    aegis::crypto::SerializedOnionLayer payload)
+{
+    using namespace aegis::protocol;
+
+    Cell data_cell{};
+    data_cell.header.message_type =
+        MessageType::relay_data;
+    data_cell.header.circuit_id =
+        circuit_id;
+    data_cell.header.sequence_number =
+        sequence;
+    data_cell.payload =
+        std::move(payload);
+
+    const CellSerializeResult result =
+        serialize_cell(data_cell);
+
+    if (!result.success()) {
         std::cerr
-            << "Failed to encrypt RELAY_DATA\n";
+            << "Failed to serialize RELAY_DATA\n";
+
+        return false;
+    }
+
+    int socket_fd{-1};
+
+    if (!connect_to_endpoint(
+            entry,
+            socket_fd)) {
+
+        return false;
+    }
+
+    const bool sent =
+        send_all(
+            socket_fd,
+            result.bytes.data(),
+            result.bytes.size()
+        );
+
+    if (!sent) {
+        std::cerr
+            << "Failed to send RELAY_DATA to "
+            << entry.relay_id
+            << '\n';
+    }
+
+    ::close(socket_fd);
+    return sent;
+}
+
+int main()
+{
+    constexpr aegis::common::CircuitId
+        circuit_id{42};
+
+    constexpr aegis::common::SequenceNumber
+        handshake_sequence{1};
+
+    constexpr aegis::common::SequenceNumber
+        data_sequence{2};
+
+    constexpr RelayEndpoint a1{
+        "127.0.0.1",
+        7101,
+        "A1"
+    };
+
+    constexpr RelayEndpoint a2{
+        "127.0.0.1",
+        7102,
+        "A2"
+    };
+
+    constexpr RelayEndpoint a3{
+        "127.0.0.1",
+        7103,
+        "A3"
+    };
+
+    std::cout
+        << aegis::common::project_name
+        << " client "
+        << aegis::common::project_version
+        << '\n'
+        << "Three-hop circuit: "
+        << a1.relay_id
+        << " -> "
+        << a2.relay_id
+        << " -> "
+        << a3.relay_id
+        << '\n'
+        << "Circuit ID: "
+        << circuit_id
+        << '\n';
+
+    aegis::crypto::HopKey key_a1{};
+    aegis::crypto::HopKey key_a2{};
+    aegis::crypto::HopKey key_a3{};
+
+    if (!establish_hop(
+            a1,
+            circuit_id,
+            handshake_sequence,
+            key_a1) ||
+        !establish_hop(
+            a2,
+            circuit_id,
+            handshake_sequence,
+            key_a2) ||
+        !establish_hop(
+            a3,
+            circuit_id,
+            handshake_sequence,
+            key_a3)) {
+
+        std::cerr
+            << "Three-hop circuit establishment failed\n";
+
+        return EXIT_FAILURE;
+    }
+
+    std::cout
+        << "Three independent hop keys established\n";
+
+    constexpr std::string_view test_message{
+        "AEGISROUTE TEST MESSAGE 001"
+    };
+
+    const std::span<const std::uint8_t>
+        message_bytes{
+            reinterpret_cast<const std::uint8_t*>(
+                test_message.data()
+            ),
+            test_message.size()
+        };
+
+    /*
+     * Build onion in reverse route order:
+     *
+     * A1 {
+     *     A2 {
+     *         A3 {
+     *             MESSAGE
+     *         }
+     *     }
+     * }
+     */
+
+    aegis::crypto::SerializedOnionLayer
+        serialized_a3{};
+
+    if (!build_onion_layer(
+            key_a3,
+            a3.relay_id,
+            circuit_id,
+            data_sequence,
+            message_bytes,
+            serialized_a3)) {
+
+        std::cerr
+            << "Failed to construct A3 onion layer\n";
 
         return EXIT_FAILURE;
     }
 
     aegis::crypto::SerializedOnionLayer
-        serialized_layer{};
+        serialized_a2{};
 
-    if (!aegis::crypto::serialize_onion_layer(
-            layer,
-            serialized_layer)) {
+    if (!build_onion_layer(
+            key_a2,
+            a2.relay_id,
+            circuit_id,
+            data_sequence,
+            serialized_a3,
+            serialized_a2)) {
 
         std::cerr
-            << "Failed to serialize onion layer\n";
+            << "Failed to construct A2 onion layer\n";
 
         return EXIT_FAILURE;
     }
 
-    Cell data_cell{};
+    aegis::crypto::SerializedOnionLayer
+        serialized_a1{};
 
-    data_cell.header.message_type =
-        MessageType::relay_data;
-
-    data_cell.header.circuit_id =
-        circuit_id;
-
-    data_cell.header.sequence_number =
-        data_sequence;
-
-    data_cell.payload =
-        std::move(serialized_layer);
-
-    const auto data_result =
-        serialize_cell(data_cell);
-
-    if (!data_result.success()) {
-        std::cerr
-            << "Failed to serialize RELAY_DATA cell\n";
-
-        return EXIT_FAILURE;
-    }
-
-    const int data_socket =
-        ::socket(
-            AF_INET,
-            SOCK_STREAM,
-            0
-        );
-
-    if (data_socket < 0) {
-        std::cerr
-            << "Failed to create RELAY_DATA socket: "
-            << std::strerror(errno)
-            << '\n';
-
-        return EXIT_FAILURE;
-    }
-
-    sockaddr_in data_address{};
-    data_address.sin_family = AF_INET;
-    data_address.sin_port = htons(server_port);
-
-    if (::inet_pton(
-            AF_INET,
-            server_address.data(),
-            &data_address.sin_addr) != 1) {
+    if (!build_onion_layer(
+            key_a1,
+            a1.relay_id,
+            circuit_id,
+            data_sequence,
+            serialized_a2,
+            serialized_a1)) {
 
         std::cerr
-            << "Invalid target address\n";
+            << "Failed to construct A1 onion layer\n";
 
-        ::close(data_socket);
-        return EXIT_FAILURE;
-    }
-
-    if (::connect(
-            data_socket,
-            reinterpret_cast<sockaddr*>(
-                &data_address
-            ),
-            sizeof(data_address)) < 0) {
-
-        std::cerr
-            << "RELAY_DATA connection failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(data_socket);
         return EXIT_FAILURE;
     }
 
     std::cout
-        << "Encrypted RELAY_DATA prepared\n"
-        << "Plaintext bytes: "
+        << "Three-layer onion constructed\n"
+        << "Application plaintext bytes: "
         << test_message.size()
         << '\n'
-        << "Wire payload bytes: "
-        << data_cell.payload.size()
+        << "Outer onion payload bytes: "
+        << serialized_a1.size()
         << '\n'
-        << "Sending RELAY_DATA sequence "
-        << data_sequence
+        << "Sending outer layer only to "
+        << a1.relay_id
         << '\n';
 
-    if (!send_all(
-            data_socket,
-            data_result.bytes.data(),
-            data_result.bytes.size())) {
+    if (!send_relay_data(
+            a1,
+            circuit_id,
+            data_sequence,
+            std::move(serialized_a1))) {
 
         std::cerr
-            << "Failed to send RELAY_DATA: "
-            << std::strerror(errno)
-            << '\n';
+            << "Three-hop RELAY_DATA send failed\n";
 
-        ::close(data_socket);
         return EXIT_FAILURE;
     }
 
-    ::close(data_socket);
-
     std::cout
-        << "Encrypted RELAY_DATA sent\n";
+        << "Three-hop encrypted RELAY_DATA sent\n";
 
     return EXIT_SUCCESS;
 }
