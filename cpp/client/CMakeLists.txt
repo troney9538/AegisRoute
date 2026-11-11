@@ -8,6 +8,7 @@ target_link_libraries(
     PRIVATE
         AegisRoute::Common
         AegisRoute::Protocol
+        AegisRoute::Crypto
 )
 
 target_compile_features(

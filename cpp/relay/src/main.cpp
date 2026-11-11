@@ -1,6 +1,11 @@
+#include "circuit_state.hpp"
+
 #include <aegis/common/version.hpp>
+#include <aegis/crypto/hop_key.hpp>
+#include <aegis/crypto/x25519.hpp>
 #include <aegis/protocol/cell.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
+#include <aegis/protocol/circuit_handshake.hpp>
 #include <aegis/protocol/constants.hpp>
 #include <aegis/protocol/serialization.hpp>
 #include <aegis/protocol/validation.hpp>
@@ -14,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <arpa/inet.h>
@@ -315,7 +321,8 @@ bool forward_cell(
 bool process_connection(
     const int connection_fd,
     const sockaddr_in& peer_address,
-    const RelayConfig& config)
+    const RelayConfig& config,
+    aegis::relay::CircuitStateTable& circuits)
 {
     using namespace aegis::protocol;
 
@@ -434,6 +441,151 @@ bool process_connection(
         << '\n'
         << "Cell validation: PASS\n";
 
+    if (cell.header.message_type ==
+        MessageType::circuit_create) {
+
+        CircuitCreatePayload create_payload{};
+
+        if (!deserialize_circuit_create(
+                cell.payload,
+                create_payload)) {
+
+            std::cerr
+                << "CIRCUIT_CREATE rejected: invalid payload\n";
+
+            return false;
+        }
+
+        if (circuits.contains(
+                cell.header.circuit_id)) {
+
+            std::cerr
+                << "CIRCUIT_CREATE rejected: circuit "
+                << cell.header.circuit_id
+                << " already exists\n";
+
+            return false;
+        }
+
+        aegis::crypto::X25519KeyPair relay_key_pair{};
+
+        if (!aegis::crypto::x25519_generate_key_pair(
+                relay_key_pair)) {
+
+            std::cerr
+                << "CIRCUIT_CREATE failed: "
+                << "X25519 key generation failed\n";
+
+            return false;
+        }
+
+        aegis::crypto::HopKey hop_key{};
+
+        if (!aegis::crypto::derive_hop_key(
+                relay_key_pair.private_key,
+                create_payload.client_public_key,
+                cell.header.circuit_id,
+                config.relay_id,
+                hop_key)) {
+
+            std::cerr
+                << "CIRCUIT_CREATE failed: "
+                << "hop-key derivation failed\n";
+
+            return false;
+        }
+
+        aegis::relay::CircuitState state{};
+        state.circuit_id =
+            cell.header.circuit_id;
+        state.ephemeral_key_pair =
+            relay_key_pair;
+        state.hop_key =
+            hop_key;
+        state.established =
+            true;
+
+        if (!circuits.insert(
+                std::move(state))) {
+
+            std::cerr
+                << "CIRCUIT_CREATE failed: "
+                << "circuit-state insertion failed\n";
+
+            return false;
+        }
+
+        CircuitCreatedPayload created_payload{};
+        created_payload.relay_public_key =
+            relay_key_pair.public_key;
+
+        const auto serialized_created =
+            serialize_circuit_created(
+                created_payload
+            );
+
+        Cell response{};
+        response.header.message_type =
+            MessageType::circuit_created;
+        response.header.circuit_id =
+            cell.header.circuit_id;
+        response.header.sequence_number =
+            cell.header.sequence_number;
+
+        response.payload.assign(
+            serialized_created.begin(),
+            serialized_created.end()
+        );
+
+        const CellSerializeResult response_result =
+            serialize_cell(response);
+
+        if (!response_result.success()) {
+            (void)circuits.erase(
+                cell.header.circuit_id
+            );
+
+            std::cerr
+                << "CIRCUIT_CREATE failed: "
+                << "response serialization failed\n";
+
+            return false;
+        }
+
+        if (!send_all(
+                connection_fd,
+                response_result.bytes.data(),
+                response_result.bytes.size())) {
+
+            (void)circuits.erase(
+                cell.header.circuit_id
+            );
+
+            std::cerr
+                << "CIRCUIT_CREATE failed: "
+                << "CIRCUIT_CREATED send failed\n";
+
+            return false;
+        }
+
+        std::cout
+            << "CIRCUIT_CREATE received\n"
+            << "Relay: "
+            << config.relay_id
+            << '\n'
+            << "Circuit "
+            << cell.header.circuit_id
+            << " established\n"
+            << "Ephemeral X25519 keypair generated\n"
+            << "Per-hop session key derived\n"
+            << "CIRCUIT_CREATED sent\n"
+            << "Active circuits: "
+            << circuits.size()
+            << '\n';
+
+        return true;
+    }
+
     if (config.has_next_hop()) {
         if (!forward_cell(config, wire_cell)) {
             std::cerr
@@ -461,6 +613,8 @@ int main(int argc, char* argv[])
 
     const RelayConfig config =
         parse_config(argc, argv);
+
+    aegis::relay::CircuitStateTable circuits{};
 
     std::cout
         << aegis::common::project_name
@@ -584,7 +738,8 @@ int main(int argc, char* argv[])
             process_connection(
                 connection_fd,
                 peer_address,
-                config
+                config,
+                circuits
             );
 
         ::close(connection_fd);

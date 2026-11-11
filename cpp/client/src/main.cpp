@@ -1,8 +1,15 @@
 #include <aegis/common/version.hpp>
+#include <aegis/crypto/hop_key.hpp>
+#include <aegis/crypto/x25519.hpp>
 #include <aegis/protocol/cell.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
+#include <aegis/protocol/circuit_handshake.hpp>
+#include <aegis/protocol/constants.hpp>
 #include <aegis/protocol/message_type.hpp>
+#include <aegis/protocol/serialization.hpp>
+#include <aegis/protocol/validation.hpp>
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -21,6 +29,7 @@ namespace {
 
 constexpr std::string_view default_server_address{"127.0.0.1"};
 constexpr int default_server_port{7000};
+constexpr std::string_view default_relay_id{"A1"};
 
 bool send_all(
     const int socket_fd,
@@ -57,6 +66,117 @@ bool send_all(
     return true;
 }
 
+bool receive_exact(
+    const int socket_fd,
+    std::uint8_t* data,
+    const std::size_t size)
+{
+    std::size_t total_received{0};
+
+    while (total_received < size) {
+        const ssize_t received =
+            ::recv(
+                socket_fd,
+                data + total_received,
+                size - total_received,
+                0
+            );
+
+        if (received < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            return false;
+        }
+
+        if (received == 0) {
+            return false;
+        }
+
+        total_received +=
+            static_cast<std::size_t>(received);
+    }
+
+    return true;
+}
+
+bool receive_cell(
+    const int socket_fd,
+    aegis::protocol::Cell& cell)
+{
+    using namespace aegis::protocol;
+
+    std::array<std::uint8_t, header_size> header_bytes{};
+
+    if (!receive_exact(
+            socket_fd,
+            header_bytes.data(),
+            header_bytes.size())) {
+
+        return false;
+    }
+
+    CellHeader header{};
+
+    if (!deserialize_header(
+            header_bytes,
+            header)) {
+
+        return false;
+    }
+
+    const ValidationResult validation =
+        validate_header(header);
+
+    if (!validation.valid()) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> wire_cell{};
+    wire_cell.reserve(
+        header_size + header.payload_length
+    );
+
+    wire_cell.insert(
+        wire_cell.end(),
+        header_bytes.begin(),
+        header_bytes.end()
+    );
+
+    if (header.payload_length > 0) {
+        const std::size_t old_size =
+            wire_cell.size();
+
+        wire_cell.resize(
+            old_size + header.payload_length
+        );
+
+        if (!receive_exact(
+                socket_fd,
+                wire_cell.data() + old_size,
+                header.payload_length)) {
+
+            return false;
+        }
+    }
+
+    Cell candidate{};
+
+    const CellParseResult result =
+        deserialize_cell(
+            wire_cell,
+            candidate
+        );
+
+    if (!result.success()) {
+        return false;
+    }
+
+    cell = std::move(candidate);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -74,7 +194,9 @@ int main(int argc, char* argv[])
         try {
             server_port = std::stoi(argv[2]);
 
-            if (server_port < 1 || server_port > 65535) {
+            if (server_port < 1 ||
+                server_port > 65535) {
+
                 throw std::out_of_range{"port"};
             }
         }
@@ -88,29 +210,58 @@ int main(int argc, char* argv[])
         }
     }
 
-    constexpr std::string_view test_message{
-        "AEGISROUTE TEST MESSAGE 001"
-    };
+    const std::string_view relay_id =
+        argc >= 4
+            ? std::string_view{argv[3]}
+            : default_relay_id;
 
-    Cell cell{};
+    if (relay_id.empty()) {
+        std::cerr << "Relay ID cannot be empty\n";
+        return EXIT_FAILURE;
+    }
 
-    cell.header.message_type =
-        MessageType::relay_data;
+    constexpr aegis::common::CircuitId circuit_id{42};
+    constexpr aegis::common::SequenceNumber sequence{1};
 
-    cell.header.circuit_id = 42;
-    cell.header.sequence_number = 1;
+    aegis::crypto::X25519KeyPair client_key_pair{};
 
-    cell.payload.assign(
-        test_message.begin(),
-        test_message.end()
+    if (!aegis::crypto::x25519_generate_key_pair(
+            client_key_pair)) {
+
+        std::cerr
+            << "Client X25519 key generation failed\n";
+
+        return EXIT_FAILURE;
+    }
+
+    CircuitCreatePayload create_payload{};
+    create_payload.client_public_key =
+        client_key_pair.public_key;
+
+    const auto serialized_create =
+        serialize_circuit_create(
+            create_payload
+        );
+
+    Cell request{};
+    request.header.message_type =
+        MessageType::circuit_create;
+    request.header.circuit_id =
+        circuit_id;
+    request.header.sequence_number =
+        sequence;
+
+    request.payload.assign(
+        serialized_create.begin(),
+        serialized_create.end()
     );
 
-    const CellSerializeResult result =
-        serialize_cell(cell);
+    const CellSerializeResult request_result =
+        serialize_cell(request);
 
-    if (!result.success()) {
+    if (!request_result.success()) {
         std::cerr
-            << "Cell serialization failed\n";
+            << "CIRCUIT_CREATE serialization failed\n";
 
         return EXIT_FAILURE;
     }
@@ -119,9 +270,14 @@ int main(int argc, char* argv[])
         << aegis::common::project_name
         << " client "
         << aegis::common::project_version
-        << '\n';
-
-    std::cout
+        << '\n'
+        << "Target relay: "
+        << relay_id
+        << '\n'
+        << "Circuit ID: "
+        << circuit_id
+        << '\n'
+        << "Ephemeral X25519 keypair generated\n"
         << "Connecting to "
         << server_address
         << ':'
@@ -142,7 +298,12 @@ int main(int argc, char* argv[])
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(server_port);
+    address.sin_port =
+        htons(
+            static_cast<std::uint16_t>(
+                server_port
+            )
+        );
 
     if (::inet_pton(
             AF_INET,
@@ -170,17 +331,15 @@ int main(int argc, char* argv[])
 
     std::cout
         << "Connected\n"
-        << "Sending "
-        << result.bytes.size()
-        << "-byte AegisRoute cell\n";
+        << "Sending CIRCUIT_CREATE\n";
 
     if (!send_all(
             socket_fd,
-            result.bytes.data(),
-            result.bytes.size())) {
+            request_result.bytes.data(),
+            request_result.bytes.size())) {
 
         std::cerr
-            << "Failed to send complete cell: "
+            << "Failed to send CIRCUIT_CREATE: "
             << std::strerror(errno)
             << '\n';
 
@@ -188,10 +347,80 @@ int main(int argc, char* argv[])
         return EXIT_FAILURE;
     }
 
+    Cell response{};
+
+    if (!receive_cell(
+            socket_fd,
+            response)) {
+
+        std::cerr
+            << "Failed to receive valid CIRCUIT_CREATED\n";
+
+        ::close(socket_fd);
+        return EXIT_FAILURE;
+    }
+
     ::close(socket_fd);
 
+    if (response.header.message_type !=
+        MessageType::circuit_created) {
+
+        std::cerr
+            << "Unexpected response message type\n";
+
+        return EXIT_FAILURE;
+    }
+
+    if (response.header.circuit_id != circuit_id) {
+        std::cerr
+            << "CIRCUIT_CREATED circuit ID mismatch\n";
+
+        return EXIT_FAILURE;
+    }
+
+    if (response.header.sequence_number != sequence) {
+        std::cerr
+            << "CIRCUIT_CREATED sequence mismatch\n";
+
+        return EXIT_FAILURE;
+    }
+
+    CircuitCreatedPayload created_payload{};
+
+    if (!deserialize_circuit_created(
+            response.payload,
+            created_payload)) {
+
+        std::cerr
+            << "Invalid CIRCUIT_CREATED payload\n";
+
+        return EXIT_FAILURE;
+    }
+
+    aegis::crypto::HopKey hop_key{};
+
+    if (!aegis::crypto::derive_hop_key(
+            client_key_pair.private_key,
+            created_payload.relay_public_key,
+            circuit_id,
+            relay_id,
+            hop_key)) {
+
+        std::cerr
+            << "Client hop-key derivation failed\n";
+
+        return EXIT_FAILURE;
+    }
+
     std::cout
-        << "Cell sent successfully\n";
+        << "CIRCUIT_CREATED received\n"
+        << "Relay public key accepted\n"
+        << "Per-hop session key derived locally\n"
+        << "Circuit "
+        << circuit_id
+        << " established with relay "
+        << relay_id
+        << '\n';
 
     return EXIT_SUCCESS;
 }
