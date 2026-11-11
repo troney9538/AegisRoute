@@ -1,5 +1,7 @@
 #include <aegis/common/version.hpp>
+#include <aegis/crypto/cell_crypto_context.hpp>
 #include <aegis/crypto/hop_key.hpp>
+#include <aegis/crypto/onion_layer.hpp>
 #include <aegis/crypto/x25519.hpp>
 #include <aegis/protocol/cell.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
@@ -421,6 +423,165 @@ int main(int argc, char* argv[])
         << " established with relay "
         << relay_id
         << '\n';
+
+    constexpr aegis::common::SequenceNumber
+        data_sequence{2};
+
+    constexpr std::string_view test_message{
+        "AEGISROUTE TEST MESSAGE 001"
+    };
+
+    const auto nonce =
+        aegis::crypto::make_cell_nonce(
+            data_sequence
+        );
+
+    const auto aad =
+        aegis::crypto::make_cell_aad(
+            aegis::protocol::version,
+            circuit_id,
+            data_sequence,
+            relay_id
+        );
+
+    const std::span<const std::uint8_t>
+        plaintext{
+            reinterpret_cast<const std::uint8_t*>(
+                test_message.data()
+            ),
+            test_message.size()
+        };
+
+    aegis::crypto::OnionLayer layer{};
+
+    if (!aegis::crypto::onion_layer_encrypt(
+            hop_key,
+            nonce,
+            plaintext,
+            aad,
+            layer)) {
+
+        std::cerr
+            << "Failed to encrypt RELAY_DATA\n";
+
+        return EXIT_FAILURE;
+    }
+
+    aegis::crypto::SerializedOnionLayer
+        serialized_layer{};
+
+    if (!aegis::crypto::serialize_onion_layer(
+            layer,
+            serialized_layer)) {
+
+        std::cerr
+            << "Failed to serialize onion layer\n";
+
+        return EXIT_FAILURE;
+    }
+
+    Cell data_cell{};
+
+    data_cell.header.message_type =
+        MessageType::relay_data;
+
+    data_cell.header.circuit_id =
+        circuit_id;
+
+    data_cell.header.sequence_number =
+        data_sequence;
+
+    data_cell.payload =
+        std::move(serialized_layer);
+
+    const auto data_result =
+        serialize_cell(data_cell);
+
+    if (!data_result.success()) {
+        std::cerr
+            << "Failed to serialize RELAY_DATA cell\n";
+
+        return EXIT_FAILURE;
+    }
+
+    const int data_socket =
+        ::socket(
+            AF_INET,
+            SOCK_STREAM,
+            0
+        );
+
+    if (data_socket < 0) {
+        std::cerr
+            << "Failed to create RELAY_DATA socket: "
+            << std::strerror(errno)
+            << '\n';
+
+        return EXIT_FAILURE;
+    }
+
+    sockaddr_in data_address{};
+    data_address.sin_family = AF_INET;
+    data_address.sin_port = htons(server_port);
+
+    if (::inet_pton(
+            AF_INET,
+            server_address.data(),
+            &data_address.sin_addr) != 1) {
+
+        std::cerr
+            << "Invalid target address\n";
+
+        ::close(data_socket);
+        return EXIT_FAILURE;
+    }
+
+    if (::connect(
+            data_socket,
+            reinterpret_cast<sockaddr*>(
+                &data_address
+            ),
+            sizeof(data_address)) < 0) {
+
+        std::cerr
+            << "RELAY_DATA connection failed: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(data_socket);
+        return EXIT_FAILURE;
+    }
+
+    std::cout
+        << "Encrypted RELAY_DATA prepared\n"
+        << "Plaintext bytes: "
+        << test_message.size()
+        << '\n'
+        << "Wire payload bytes: "
+        << data_cell.payload.size()
+        << '\n'
+        << "Sending RELAY_DATA sequence "
+        << data_sequence
+        << '\n';
+
+    if (!send_all(
+            data_socket,
+            data_result.bytes.data(),
+            data_result.bytes.size())) {
+
+        std::cerr
+            << "Failed to send RELAY_DATA: "
+            << std::strerror(errno)
+            << '\n';
+
+        ::close(data_socket);
+        return EXIT_FAILURE;
+    }
+
+    ::close(data_socket);
+
+    std::cout
+        << "Encrypted RELAY_DATA sent\n";
 
     return EXIT_SUCCESS;
 }

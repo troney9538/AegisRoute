@@ -4,6 +4,7 @@ find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 add_library(aegis-crypto
     src/chacha20_poly1305.cpp
+    src/cell_crypto_context.cpp
     src/hkdf_sha256.cpp
     src/hop_key.cpp
     src/onion_layer.cpp
@@ -24,6 +25,7 @@ target_include_directories(aegis-crypto
 
 target_link_libraries(aegis-crypto
     PUBLIC
+        AegisRoute::Common
         OpenSSL::Crypto
 )
 
@@ -86,6 +88,15 @@ add_executable(aegis-three-hop-onion-test
 )
 
 target_link_libraries(aegis-three-hop-onion-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-cell-crypto-context-test
+    tests/cell_crypto_context_test.cpp
+)
+
+target_link_libraries(aegis-cell-crypto-context-test
     PRIVATE
         AegisRoute::Crypto
 )

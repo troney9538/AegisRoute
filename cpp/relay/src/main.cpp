@@ -1,7 +1,9 @@
 #include "circuit_state.hpp"
 
 #include <aegis/common/version.hpp>
+#include <aegis/crypto/cell_crypto_context.hpp>
 #include <aegis/crypto/hop_key.hpp>
+#include <aegis/crypto/onion_layer.hpp>
 #include <aegis/crypto/x25519.hpp>
 #include <aegis/protocol/cell.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
@@ -582,6 +584,95 @@ bool process_connection(
             << "Active circuits: "
             << circuits.size()
             << '\n';
+
+        return true;
+    }
+
+    if (cell.header.message_type ==
+        MessageType::relay_data) {
+
+        aegis::relay::CircuitState* circuit =
+            circuits.find(
+                cell.header.circuit_id
+            );
+
+        if (circuit == nullptr ||
+            !circuit->established) {
+
+            std::cerr
+                << "RELAY_DATA rejected: "
+                << "circuit is not established\n";
+
+            return false;
+        }
+
+        aegis::crypto::OnionLayer layer{};
+
+        if (!aegis::crypto::deserialize_onion_layer(
+                cell.payload,
+                layer)) {
+
+            std::cerr
+                << "RELAY_DATA rejected: "
+                << "invalid onion layer\n";
+
+            return false;
+        }
+
+        const auto aad =
+            aegis::crypto::make_cell_aad(
+                cell.header.protocol_version,
+                cell.header.circuit_id,
+                cell.header.sequence_number,
+                config.relay_id
+            );
+
+        std::vector<std::uint8_t> plaintext{};
+
+        if (!aegis::crypto::onion_layer_decrypt(
+                circuit->hop_key,
+                layer,
+                aad,
+                plaintext)) {
+
+            std::cerr
+                << "RELAY_DATA rejected: "
+                << "AEAD authentication failed\n";
+
+            return false;
+        }
+
+        std::cout
+            << "Encrypted RELAY_DATA authenticated\n"
+            << "Relay: "
+            << config.relay_id
+            << '\n'
+            << "Circuit: "
+            << cell.header.circuit_id
+            << '\n'
+            << "Sequence: "
+            << cell.header.sequence_number
+            << '\n'
+            << "Onion layer removed successfully\n"
+            << "Recovered plaintext length: "
+            << plaintext.size()
+            << '\n';
+
+        if (config.has_next_hop()) {
+            std::cout
+                << "Inner payload ready for next-hop forwarding\n";
+        }
+        else {
+            const std::string recovered(
+                plaintext.begin(),
+                plaintext.end()
+            );
+
+            std::cout
+                << "Terminal plaintext: "
+                << recovered
+                << '\n';
+        }
 
         return true;
     }
