@@ -23,6 +23,7 @@ namespace
 struct RouterConfig
 {
     int listen_port{7000};
+    std::string bind_address{"0.0.0.0"};
     std::string router_id{"UNSET"};
     std::string next_hop_address{};
     int next_hop_port{0};
@@ -42,7 +43,8 @@ void print_usage(const char* program)
         << program
         << " <listen-port>"
         << " --router-id <id>"
-        << " --next-hop <address:port>\n";
+        << " --next-hop <address:port>"
+        << " [--bind-address <IPv4-address>]\n";
 }
 
 bool parse_port(
@@ -100,7 +102,7 @@ bool parse_arguments(
     char* argv[],
     RouterConfig& config)
 {
-    if (argc != 6) {
+    if (argc != 6 && argc != 8) {
         return false;
     }
 
@@ -129,6 +131,16 @@ bool parse_arguments(
         return false;
     }
 
+    if (argc == 8) {
+        if (std::string_view{argv[6]} != "--bind-address") {
+            return false;
+        }
+        in_addr parsed_address{};
+        if (::inet_pton(AF_INET, argv[7], &parsed_address) != 1) {
+            return false;
+        }
+        config.bind_address = argv[7];
+    }
     return true;
 }
 
@@ -578,7 +590,13 @@ int main(int argc, char* argv[])
 
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (::inet_pton(AF_INET,
+                    config.bind_address.c_str(),
+                    &address.sin_addr) != 1) {
+        std::cerr << "Invalid bind address\n";
+        ::close(listen_fd);
+        return EXIT_FAILURE;
+    }
     address.sin_port =
         htons(static_cast<std::uint16_t>(
             config.listen_port));
@@ -607,7 +625,9 @@ int main(int argc, char* argv[])
     }
 
     std::cout
-        << "Router listening on 0.0.0.0:"
+        << "Router listening on "
+        << config.bind_address
+        << ":"
         << config.listen_port
         << '\n';
 

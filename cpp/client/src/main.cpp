@@ -540,10 +540,10 @@ int main(int argc, char* argv[])
      * CIRCUIT_CREATED cells without participating in
      * X25519/HKDF key establishment.
      */
-    if ((argc == 2 || argc == 3) &&
+    if ((argc == 2 || argc == 3 || argc == 5) &&
         std::string_view{argv[1]} == "--ab-test") {
 
-        if (argc == 3) {
+        if (argc >= 3) {
             try {
                 const std::string value{argv[2]};
                 std::size_t consumed{0};
@@ -571,9 +571,59 @@ int main(int argc, char* argv[])
             }
         }
 
+        std::string ingress_address{"10.60.20.10"};
+        int ingress_port{7000};
+
+        if (argc == 5) {
+            if (std::string_view{argv[3]} != "--ingress") {
+                std::cerr << "Expected --ingress option\n";
+                return EXIT_FAILURE;
+            }
+
+            const std::string endpoint{argv[4]};
+            const auto separator = endpoint.rfind(':');
+
+            if (separator == std::string::npos ||
+                separator == 0 ||
+                separator + 1 >= endpoint.size()) {
+                std::cerr << "Invalid ingress endpoint\n";
+                return EXIT_FAILURE;
+            }
+
+            ingress_address = endpoint.substr(0, separator);
+
+            in_addr parsed_address{};
+            if (::inet_pton(
+                    AF_INET,
+                    ingress_address.c_str(),
+                    &parsed_address) != 1) {
+                std::cerr << "Invalid ingress IPv4 address\n";
+                return EXIT_FAILURE;
+            }
+
+            try {
+                const std::string port_text =
+                    endpoint.substr(separator + 1);
+                std::size_t consumed{0};
+                const int parsed_port =
+                    std::stoi(port_text, &consumed, 10);
+
+                if (consumed != port_text.size() ||
+                    parsed_port < 1 || parsed_port > 65535) {
+                    throw std::invalid_argument{"invalid port"};
+                }
+
+                ingress_port = parsed_port;
+            }
+            catch (const std::exception&) {
+                std::cerr << "Invalid ingress port\n";
+                return EXIT_FAILURE;
+            }
+        }
+
         const RelayEndpoint b1{
-            "10.60.20.10",
-            7000,
+            ingress_address,
+            ingress_port,
             "B1"
         };
 
@@ -589,7 +639,8 @@ int main(int argc, char* argv[])
             << '\n'
             << "A-B multi-domain handshake test\n"
             << "Logical relay: B1\n"
-            << "Ingress: Router-A at 10.60.20.10:7000\n"
+            << "Ingress: " << ingress_address
+            << ":" << ingress_port << "\n"
             << "Circuit ID: "
             << circuit_id
             << '\n';
