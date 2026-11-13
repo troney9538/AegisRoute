@@ -5,14 +5,24 @@
 #include <aegis/crypto/x25519.hpp>
 
 #include <cstddef>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
 namespace aegis::relay {
 
+struct DownstreamCircuit
+{
+    std::string relay_id{};
+    aegis::common::CircuitId circuit_id{0};
+};
+
 struct CircuitState
 {
     aegis::common::CircuitId circuit_id{0};
+
+    std::optional<DownstreamCircuit> downstream{};
 
     aegis::crypto::X25519KeyPair ephemeral_key_pair{};
 

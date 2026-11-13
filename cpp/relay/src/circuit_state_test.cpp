@@ -82,6 +82,58 @@ int main()
             "retrieved circuit preserves state"
         );
 
+    // New circuits must not have an implicit downstream hop.
+    all_passed &=
+        expect(
+            found != nullptr &&
+            !found->downstream.has_value(),
+            "new circuit has no downstream association"
+        );
+
+    // Associate the parent circuit with a downstream relay.
+    CircuitState* mutable_state = table.find(42);
+
+    if (mutable_state != nullptr) {
+        mutable_state->downstream =
+            aegis::relay::DownstreamCircuit{
+                "B2",
+                84
+            };
+    }
+
+    const CircuitState* linked = table.find(42);
+
+    all_passed &=
+        expect(
+            linked != nullptr &&
+            linked->downstream.has_value(),
+            "downstream association is stored"
+        );
+
+    all_passed &=
+        expect(
+            linked != nullptr &&
+            linked->downstream.has_value() &&
+            linked->downstream->relay_id == "B2" &&
+            linked->downstream->circuit_id == 84,
+            "downstream relay and circuit ID are preserved"
+        );
+
+    // Removing a downstream association must preserve the parent.
+    if (mutable_state != nullptr) {
+        mutable_state->downstream.reset();
+    }
+
+    const CircuitState* cleared = table.find(42);
+
+    all_passed &=
+        expect(
+            cleared != nullptr &&
+            cleared->established &&
+            !cleared->downstream.has_value(),
+            "downstream association clears without deleting parent"
+        );
+
     CircuitState duplicate{};
     duplicate.circuit_id = 42;
 
