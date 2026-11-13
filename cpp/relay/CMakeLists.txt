@@ -34,3 +34,50 @@ target_compile_features(
     PRIVATE
         cxx_std_23
 )
+
+add_executable(
+    aegis-tcp-connect-test
+    src/tcp_connect_test.cpp
+)
+
+target_compile_features(
+    aegis-tcp-connect-test
+    PRIVATE
+        cxx_std_23
+)
+
+target_compile_options(
+    aegis-tcp-connect-test
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+add_executable(
+    aegis-tcp-connect-timeout-test
+    src/tcp_connect_timeout_test.cpp
+)
+
+target_compile_features(
+    aegis-tcp-connect-timeout-test
+    PRIVATE
+        cxx_std_23
+)
+
+target_compile_options(
+    aegis-tcp-connect-timeout-test
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+target_link_options(
+    aegis-tcp-connect-timeout-test
+    PRIVATE
+        "LINKER:--wrap=connect"
+        "LINKER:--wrap=poll"
+)
