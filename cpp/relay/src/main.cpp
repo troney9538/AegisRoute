@@ -26,6 +26,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -153,6 +154,30 @@ struct RelayConfig
     }
 
     return config;
+}
+
+bool configure_socket_timeouts(
+    const int socket_fd,
+    const long timeout_seconds = 5)
+{
+    const timeval timeout{
+        timeout_seconds,
+        0
+    };
+
+    return
+        ::setsockopt(
+            socket_fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &timeout,
+            sizeof(timeout)) == 0 &&
+        ::setsockopt(
+            socket_fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &timeout,
+            sizeof(timeout)) == 0;
 }
 
 bool receive_exact(
@@ -863,6 +888,14 @@ int main(int argc, char* argv[])
 
             ::close(listen_fd);
             return EXIT_FAILURE;
+        }
+
+        if (!configure_socket_timeouts(connection_fd)) {
+            std::cerr
+                << "Failed to configure connection timeouts\n";
+
+            ::close(connection_fd);
+            continue;
         }
 
         const bool success =
