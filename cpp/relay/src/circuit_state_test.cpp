@@ -90,6 +90,39 @@ int main()
             "new circuit has no downstream association"
         );
 
+    all_passed &=
+        expect(
+            found != nullptr &&
+            found->extension_state ==
+                aegis::relay::ExtensionState::idle,
+            "new circuit starts with idle extension state"
+        );
+
+    // An extension may be pending without a downstream association.
+    CircuitState* pending_state = table.find(42);
+
+    if (pending_state != nullptr) {
+        pending_state->extension_state =
+            aegis::relay::ExtensionState::pending;
+    }
+
+    const CircuitState* pending = table.find(42);
+
+    all_passed &=
+        expect(
+            pending != nullptr &&
+            pending->established &&
+            pending->extension_state ==
+                aegis::relay::ExtensionState::pending &&
+            !pending->downstream.has_value(),
+            "pending extension preserves parent circuit"
+        );
+
+    if (pending_state != nullptr) {
+        pending_state->extension_state =
+            aegis::relay::ExtensionState::idle;
+    }
+
     // Associate the parent circuit with a downstream relay.
     CircuitState* mutable_state = table.find(42);
 
@@ -132,6 +165,103 @@ int main()
             cleared->established &&
             !cleared->downstream.has_value(),
             "downstream association clears without deleting parent"
+        );
+
+    // Exercise the controlled extension lifecycle independently.
+    CircuitState lifecycle{};
+    lifecycle.circuit_id = 100;
+    lifecycle.established = true;
+
+    all_passed &=
+        expect(
+            lifecycle.begin_extension(),
+            "extension begins on established idle circuit"
+        );
+
+    all_passed &=
+        expect(
+            !lifecycle.begin_extension(),
+            "duplicate pending extension is rejected"
+        );
+
+    all_passed &=
+        expect(
+            !lifecycle.commit_extension({"", 200}),
+            "empty downstream relay ID is rejected"
+        );
+
+    all_passed &=
+        expect(
+            !lifecycle.commit_extension({"B2", 0}),
+            "zero downstream circuit ID is rejected"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.extension_state ==
+                aegis::relay::ExtensionState::pending &&
+            !lifecycle.downstream.has_value(),
+            "invalid commit preserves pending state"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.abort_extension(),
+            "pending extension can be aborted"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.established &&
+            lifecycle.extension_state ==
+                aegis::relay::ExtensionState::idle &&
+            !lifecycle.downstream.has_value(),
+            "aborted extension preserves established parent"
+        );
+
+    all_passed &=
+        expect(
+            !lifecycle.abort_extension(),
+            "abort without pending extension is rejected"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.begin_extension(),
+            "extension can restart after abort"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.commit_extension({"B2", 200}),
+            "valid downstream extension commits"
+        );
+
+    all_passed &=
+        expect(
+            lifecycle.extension_state ==
+                aegis::relay::ExtensionState::established &&
+            lifecycle.downstream.has_value() &&
+            lifecycle.downstream->relay_id == "B2" &&
+            lifecycle.downstream->circuit_id == 200,
+            "committed extension preserves downstream metadata"
+        );
+
+    all_passed &=
+        expect(
+            !lifecycle.begin_extension() &&
+            !lifecycle.commit_extension({"B3", 300}) &&
+            !lifecycle.abort_extension(),
+            "established downstream cannot be overwritten"
+        );
+
+    CircuitState inactive{};
+    inactive.circuit_id = 101;
+
+    all_passed &=
+        expect(
+            !inactive.begin_extension(),
+            "unestablished parent cannot begin extension"
         );
 
     CircuitState duplicate{};

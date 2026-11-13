@@ -12,6 +12,13 @@
 
 namespace aegis::relay {
 
+enum class ExtensionState
+{
+    idle,
+    pending,
+    established
+};
+
 struct DownstreamCircuit
 {
     std::string relay_id{};
@@ -24,11 +31,54 @@ struct CircuitState
 
     std::optional<DownstreamCircuit> downstream{};
 
+    ExtensionState extension_state{ExtensionState::idle};
+
     aegis::crypto::X25519KeyPair ephemeral_key_pair{};
 
     aegis::crypto::HopKey hop_key{};
 
     bool established{false};
+
+    [[nodiscard]]
+    bool begin_extension() noexcept
+    {
+        if (!established ||
+            extension_state != ExtensionState::idle ||
+            downstream.has_value()) {
+            return false;
+        }
+
+        extension_state = ExtensionState::pending;
+        return true;
+    }
+
+    [[nodiscard]]
+    bool commit_extension(DownstreamCircuit next)
+    {
+        if (!established ||
+            extension_state != ExtensionState::pending ||
+            downstream.has_value() ||
+            next.relay_id.empty() ||
+            next.circuit_id == 0) {
+            return false;
+        }
+
+        downstream = std::move(next);
+        extension_state = ExtensionState::established;
+        return true;
+    }
+
+    [[nodiscard]]
+    bool abort_extension() noexcept
+    {
+        if (extension_state != ExtensionState::pending ||
+            downstream.has_value()) {
+            return false;
+        }
+
+        extension_state = ExtensionState::idle;
+        return true;
+    }
 };
 
 class CircuitStateTable
