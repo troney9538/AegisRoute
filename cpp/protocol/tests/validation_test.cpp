@@ -23,6 +23,25 @@ int main()
     assert(valid_result.valid());
     assert(valid_result.error == ValidationError::none);
 
+    // Circuit-extension messages must be accepted.
+    CellHeader extend_header = valid_header;
+    extend_header.message_type = MessageType::circuit_extend;
+
+    const auto extend_result =
+        validate_header(extend_header);
+
+    assert(extend_result.valid());
+    assert(extend_result.error == ValidationError::none);
+
+    CellHeader extended_header = valid_header;
+    extended_header.message_type = MessageType::circuit_extended;
+
+    const auto extended_result =
+        validate_header(extended_header);
+
+    assert(extended_result.valid());
+    assert(extended_result.error == ValidationError::none);
+
     // Incorrect protocol magic must be rejected.
     CellHeader bad_magic = valid_header;
     bad_magic.magic_value = 0xDEADBEEFU;

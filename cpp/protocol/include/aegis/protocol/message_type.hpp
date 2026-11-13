@@ -16,7 +16,10 @@ enum class MessageType : std::uint8_t
     circuit_destroy = 4,
 
     heartbeat = 5,
-    error = 6
+    error = 6,
+
+    circuit_extend = 7,
+    circuit_extended = 8
 };
 
 } // namespace aegis::protocol

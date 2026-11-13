@@ -18,6 +18,8 @@ constexpr bool is_valid_message_type(
     case MessageType::circuit_destroy:
     case MessageType::heartbeat:
     case MessageType::error:
+    case MessageType::circuit_extend:
+    case MessageType::circuit_extended:
         return true;
 
     case MessageType::invalid:
