@@ -1,4 +1,5 @@
 #include "circuit_state.hpp"
+#include "tcp_connect.hpp"
 
 #include <aegis/common/version.hpp>
 #include <aegis/crypto/cell_crypto_context.hpp>
@@ -270,6 +271,14 @@ bool forward_cell(
         return false;
     }
 
+    if (!configure_socket_timeouts(forward_fd)) {
+        std::cerr
+            << "Forwarding failed: socket timeout configuration\n";
+
+        ::close(forward_fd);
+        return false;
+    }
+
     sockaddr_in next_hop{};
     next_hop.sin_family = AF_INET;
     next_hop.sin_port =
@@ -296,18 +305,17 @@ bool forward_cell(
         return false;
     }
 
-    if (::connect(
+    if (!aegis::relay::connect_with_timeout(
             forward_fd,
-            reinterpret_cast<const sockaddr*>(&next_hop),
-            sizeof(next_hop)) < 0) {
+            next_hop,
+            3000)) {
 
         std::cerr
             << "Forwarding failed: cannot connect to "
             << config.next_hop_address
             << ':'
             << config.next_hop_port
-            << ": "
-            << std::strerror(errno)
+            << " (connection failed or timed out)"
             << '\n';
 
         ::close(forward_fd);
