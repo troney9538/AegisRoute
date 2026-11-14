@@ -621,6 +621,25 @@ bool process_connection(
         return true;
     }
 
+    /*
+     * Circuit-extension control messages must not be accepted
+     * or forwarded without authenticated circuit handling.
+     *
+     * Reject them until the authenticated extension protocol
+     * and downstream handshake verification are implemented.
+     */
+    if (cell.header.message_type ==
+            MessageType::circuit_extend ||
+        cell.header.message_type ==
+            MessageType::circuit_extended) {
+
+        std::cerr
+            << "Circuit extension control rejected: "
+            << "authenticated handling not implemented\n";
+
+        return false;
+    }
+
     if (cell.header.message_type ==
         MessageType::relay_data) {
 
