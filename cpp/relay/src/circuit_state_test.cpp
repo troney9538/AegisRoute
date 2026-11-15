@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -50,7 +51,7 @@ int main()
 
     all_passed &=
         expect(
-            table.insert(state),
+            table.insert(std::move(state)),
             "circuit 42 inserts successfully"
         );
 
@@ -269,7 +270,7 @@ int main()
 
     all_passed &=
         expect(
-            !table.insert(duplicate),
+            !table.insert(std::move(duplicate)),
             "duplicate circuit ID is rejected"
         );
 

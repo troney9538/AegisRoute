@@ -2,6 +2,8 @@
 #include <aegis/crypto/hop_key.hpp>
 #include <aegis/crypto/x25519.hpp>
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -91,7 +93,7 @@ int main()
 
     all_passed &=
         expect(
-            client_key == relay_key,
+            CRYPTO_memcmp(client_key.data(), relay_key.data(), client_key.size()) == 0,
             "client and relay derive identical hop key"
         );
 

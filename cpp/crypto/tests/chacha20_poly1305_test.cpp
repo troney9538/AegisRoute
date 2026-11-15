@@ -42,7 +42,7 @@ int main()
 
     ChaCha20Poly1305Key key{};
     for (std::size_t index{0}; index < key.size(); ++index) {
-        key[index] = static_cast<std::uint8_t>(index);
+        key.data()[index] = static_cast<std::uint8_t>(index);
     }
 
     ChaCha20Poly1305Nonce nonce{};

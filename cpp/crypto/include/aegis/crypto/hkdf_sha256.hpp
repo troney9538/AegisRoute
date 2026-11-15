@@ -1,5 +1,7 @@
 #pragma once
 
+#include <aegis/crypto/secure_buffer.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,7 +12,7 @@ namespace aegis::crypto {
 inline constexpr std::size_t hkdf_sha256_key_size{32};
 
 using HkdfSha256Key =
-    std::array<std::uint8_t, hkdf_sha256_key_size>;
+    SecureBuffer<hkdf_sha256_key_size>;
 
 [[nodiscard]]
 bool hkdf_sha256_derive_key(

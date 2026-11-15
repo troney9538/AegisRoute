@@ -26,6 +26,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 
@@ -416,7 +417,7 @@ bool establish_hop(
         return false;
     }
 
-    hop_key = candidate_key;
+    hop_key = std::move(candidate_key);
 
     std::cout
         << endpoint.relay_id

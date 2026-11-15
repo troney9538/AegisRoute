@@ -530,13 +530,16 @@ bool process_connection(
             return false;
         }
 
+        const auto relay_public_key =
+            relay_key_pair.public_key;
+
         aegis::relay::CircuitState state{};
         state.circuit_id =
             cell.header.circuit_id;
         state.ephemeral_key_pair =
-            relay_key_pair;
+            std::move(relay_key_pair);
         state.hop_key =
-            hop_key;
+            std::move(hop_key);
         state.established =
             true;
 
@@ -552,7 +555,7 @@ bool process_connection(
 
         CircuitCreatedPayload created_payload{};
         created_payload.relay_public_key =
-            relay_key_pair.public_key;
+            relay_public_key;
 
         const auto serialized_created =
             serialize_circuit_created(

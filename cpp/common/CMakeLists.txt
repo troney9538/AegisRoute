@@ -24,3 +24,11 @@ target_link_libraries(
     PRIVATE
         AegisRoute::Common
 )
+
+# AegisRoute CTest registration for common tests.
+if(BUILD_TESTING)
+    add_test(
+        NAME aegis-common-test
+        COMMAND aegis-common-test
+    )
+endif()

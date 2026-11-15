@@ -1,6 +1,8 @@
 #include <aegis/crypto/hop_key.hpp>
 #include <aegis/crypto/x25519.hpp>
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -25,12 +27,25 @@ template <typename Array>
 bool is_all_zero(const Array& value)
 {
     return std::all_of(
-        value.begin(),
-        value.end(),
+        value.data(),
+        value.data() + value.size(),
         [](std::uint8_t byte) {
             return byte == 0;
         }
     );
+}
+
+
+[[nodiscard]]
+bool secure_equal(
+    const aegis::crypto::HopKey& left,
+    const aegis::crypto::HopKey& right)
+{
+    return CRYPTO_memcmp(
+        left.data(),
+        right.data(),
+        left.size()
+    ) == 0;
 }
 
 } // namespace
@@ -101,7 +116,7 @@ int main()
 
     all_passed &=
         expect(
-            client_key == relay_key,
+            secure_equal(client_key, relay_key),
             "client and relay derive identical A1 hop key"
         );
 
@@ -124,7 +139,7 @@ int main()
 
     all_passed &=
         expect(
-            different_relay_key != client_key,
+            !secure_equal(different_relay_key, client_key),
             "different relay ID produces different hop key"
         );
 
@@ -147,14 +162,13 @@ int main()
 
     all_passed &=
         expect(
-            different_circuit_key != client_key,
+            !secure_equal(different_circuit_key, client_key),
             "different circuit ID produces different hop key"
         );
 
     aegis::crypto::HopKey rejected_output{};
-    rejected_output.fill(0x5a);
+    std::fill_n(rejected_output.data(), rejected_output.size(), 0x5a);
 
-    const auto preserved_output = rejected_output;
 
     const bool empty_relay_accepted =
         aegis::crypto::derive_hop_key(
@@ -173,7 +187,11 @@ int main()
 
     all_passed &=
         expect(
-            rejected_output == preserved_output,
+            std::all_of(
+                rejected_output.data(),
+                rejected_output.data() + rejected_output.size(),
+                [](std::uint8_t byte) { return byte == 0x5a; }
+            ),
             "failed derivation preserves caller output"
         );
 

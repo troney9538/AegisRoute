@@ -8,6 +8,7 @@ add_library(aegis-crypto
     src/ed25519.cpp
     src/hkdf_sha256.cpp
     src/hop_key.cpp
+    src/ml_kem_768.cpp
     src/onion_layer.cpp
     src/x25519.cpp
 )
@@ -44,6 +45,15 @@ add_executable(aegis-ed25519-test
 )
 
 target_link_libraries(aegis-ed25519-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-ml-kem-768-test
+    tests/ml_kem_768_test.cpp
+)
+
+target_link_libraries(aegis-ml-kem-768-test
     PRIVATE
         AegisRoute::Crypto
 )
@@ -110,3 +120,60 @@ target_link_libraries(aegis-cell-crypto-context-test
     PRIVATE
         AegisRoute::Crypto
 )
+
+add_executable(aegis-secure-buffer-test
+    tests/secure_buffer_test.cpp
+)
+
+target_link_libraries(aegis-secure-buffer-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+# AegisRoute CTest registration for cryptographic tests.
+if(BUILD_TESTING)
+    add_test(
+        NAME aegis-chacha20-poly1305-test
+        COMMAND aegis-chacha20-poly1305-test
+    )
+    add_test(
+        NAME aegis-ed25519-test
+        COMMAND aegis-ed25519-test
+    )
+    add_test(
+        NAME aegis-ml-kem-768-test
+        COMMAND aegis-ml-kem-768-test
+    )
+    add_test(
+        NAME aegis-x25519-test
+        COMMAND aegis-x25519-test
+    )
+    add_test(
+        NAME aegis-hkdf-sha256-test
+        COMMAND aegis-hkdf-sha256-test
+    )
+    add_test(
+        NAME aegis-hop-key-test
+        COMMAND aegis-hop-key-test
+    )
+    add_test(
+        NAME aegis-hop-crypto-test
+        COMMAND aegis-hop-crypto-test
+    )
+    add_test(
+        NAME aegis-onion-layer-test
+        COMMAND aegis-onion-layer-test
+    )
+    add_test(
+        NAME aegis-three-hop-onion-test
+        COMMAND aegis-three-hop-onion-test
+    )
+    add_test(
+        NAME aegis-cell-crypto-context-test
+        COMMAND aegis-cell-crypto-context-test
+    )
+    add_test(
+        NAME aegis-secure-buffer-test
+        COMMAND aegis-secure-buffer-test
+    )
+endif()

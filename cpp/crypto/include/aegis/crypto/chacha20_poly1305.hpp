@@ -1,5 +1,7 @@
 #pragma once
 
+#include <aegis/crypto/secure_buffer.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +15,7 @@ inline constexpr std::size_t chacha20_poly1305_nonce_size{12};
 inline constexpr std::size_t chacha20_poly1305_tag_size{16};
 
 using ChaCha20Poly1305Key =
-    std::array<std::uint8_t, chacha20_poly1305_key_size>;
+    SecureBuffer<chacha20_poly1305_key_size>;
 
 using ChaCha20Poly1305Nonce =
     std::array<std::uint8_t, chacha20_poly1305_nonce_size>;

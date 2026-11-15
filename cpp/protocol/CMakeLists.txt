@@ -103,3 +103,35 @@ target_link_libraries(
     PRIVATE
         AegisRoute::Protocol
 )
+
+# AegisRoute CTest registration for protocol tests.
+if(BUILD_TESTING)
+    add_test(
+        NAME aegis-cell-header-test
+        COMMAND aegis-cell-header-test
+    )
+    add_test(
+        NAME aegis-validation-test
+        COMMAND aegis-validation-test
+    )
+    add_test(
+        NAME aegis-serialization-test
+        COMMAND aegis-serialization-test
+    )
+    add_test(
+        NAME aegis-cell-test
+        COMMAND aegis-cell-test
+    )
+    add_test(
+        NAME aegis-cell-serialization-test
+        COMMAND aegis-cell-serialization-test
+    )
+    add_test(
+        NAME aegis-circuit-handshake-test
+        COMMAND aegis-circuit-handshake-test
+    )
+    add_test(
+        NAME aegis-circuit-extension-test
+        COMMAND aegis-circuit-extension-test
+    )
+endif()

@@ -24,4 +24,7 @@ add_compile_options(
 
 message(STATUS "Configuring AegisRoute ${PROJECT_VERSION}")
 
+# Enable CTest infrastructure for automated regression testing.
+include(CTest)
+
 add_subdirectory(cpp)

@@ -81,3 +81,19 @@ target_link_options(
         "LINKER:--wrap=connect"
         "LINKER:--wrap=poll"
 )
+
+# AegisRoute CTest registration for relay tests.
+if(BUILD_TESTING)
+    add_test(
+        NAME aegis-circuit-state-test
+        COMMAND aegis-circuit-state-test
+    )
+    add_test(
+        NAME aegis-tcp-connect-test
+        COMMAND aegis-tcp-connect-test
+    )
+    add_test(
+        NAME aegis-tcp-connect-timeout-test
+        COMMAND aegis-tcp-connect-timeout-test
+    )
+endif()
