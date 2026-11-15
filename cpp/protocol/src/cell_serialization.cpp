@@ -23,6 +23,13 @@ CellSerializeResult serialize_cell(const Cell& cell)
     header.payload_length =
         static_cast<std::uint32_t>(cell.payload.size());
 
+    if (!validate_header(header).valid()) {
+        return {
+            CellSerializeError::invalid_header,
+            {}
+        };
+    }
+
     const SerializedHeader serialized_header =
         serialize_header(header);
 

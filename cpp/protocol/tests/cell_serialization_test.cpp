@@ -122,6 +122,57 @@ int main()
 
     std::cout << "Oversized payload rejection passed\n";
 
+    // Outgoing cells with unknown message types must fail closed.
+    Cell invalid_outgoing = cell;
+    invalid_outgoing.header.message_type =
+        static_cast<MessageType>(0xFFU);
+
+    const CellSerializeResult invalid_outgoing_result =
+        serialize_cell(invalid_outgoing);
+
+    assert(!invalid_outgoing_result.success());
+    assert(
+        invalid_outgoing_result.error ==
+        CellSerializeError::invalid_header
+    );
+    assert(invalid_outgoing_result.bytes.empty());
+
+    std::cout << "Invalid outgoing message rejection passed\n";
+
+    // Outgoing cells must reject incorrect protocol magic.
+    Cell invalid_outgoing_magic = cell;
+    invalid_outgoing_magic.header.magic_value = 0xDEADBEEFU;
+
+    const auto invalid_magic_result =
+        serialize_cell(invalid_outgoing_magic);
+
+    assert(!invalid_magic_result.success());
+    assert(
+        invalid_magic_result.error ==
+        CellSerializeError::invalid_header
+    );
+    assert(invalid_magic_result.bytes.empty());
+
+    std::cout << "Invalid outgoing magic rejection passed\n";
+
+    // Outgoing cells must reject unsupported protocol versions.
+    Cell invalid_outgoing_version = cell;
+    invalid_outgoing_version.header.protocol_version =
+        static_cast<std::uint8_t>(version + 1U);
+
+    const auto invalid_outgoing_version_result =
+        serialize_cell(invalid_outgoing_version);
+
+    assert(!invalid_outgoing_version_result.success());
+    assert(
+        invalid_outgoing_version_result.error ==
+        CellSerializeError::invalid_header
+    );
+    assert(invalid_outgoing_version_result.bytes.empty());
+
+    std::cout << "Invalid outgoing version rejection passed\n";
+
+
     //
     // deserialize_cell() tests
     //
