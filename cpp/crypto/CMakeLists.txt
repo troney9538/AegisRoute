@@ -7,6 +7,7 @@ add_library(aegis-crypto
     src/cell_crypto_context.cpp
     src/ed25519.cpp
     src/hkdf_sha256.cpp
+    src/hybrid_key_schedule.cpp
     src/hop_key.cpp
     src/ml_kem_768.cpp
     src/onion_layer.cpp
@@ -72,6 +73,15 @@ add_executable(aegis-hkdf-sha256-test
 )
 
 target_link_libraries(aegis-hkdf-sha256-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-hybrid-key-schedule-test
+    tests/hybrid_key_schedule_test.cpp
+)
+
+target_link_libraries(aegis-hybrid-key-schedule-test
     PRIVATE
         AegisRoute::Crypto
 )
@@ -151,6 +161,10 @@ if(BUILD_TESTING)
     add_test(
         NAME aegis-hkdf-sha256-test
         COMMAND aegis-hkdf-sha256-test
+    )
+    add_test(
+        NAME aegis-hybrid-key-schedule-test
+        COMMAND aegis-hybrid-key-schedule-test
     )
     add_test(
         NAME aegis-hop-key-test

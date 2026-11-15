@@ -4,7 +4,7 @@ set -euo pipefail
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${SOURCE_DIR}/build"
-EXPECTED_TESTS=22
+EXPECTED_TESTS=23
 
 echo "=== AEGISROUTE REGRESSION GATE ==="
 
@@ -70,8 +70,8 @@ expected = [
     if line.strip()
 ]
 
-if len(expected) != 22 or len(set(expected)) != 22:
-    print("FAIL: Expected test manifest must contain 22 unique names.")
+if len(expected) != 23 or len(set(expected)) != 23:
+    print("FAIL: Expected test manifest must contain 23 unique names.")
     sys.exit(1)
 
 result = subprocess.run(
@@ -101,7 +101,7 @@ if expected_counts != registered_counts:
 
     sys.exit(1)
 
-print("TEST IDENTITIES: PASS (22/22)")
+print("TEST IDENTITIES: PASS (23/23)")
 PYTHON
 then
     exit 1
