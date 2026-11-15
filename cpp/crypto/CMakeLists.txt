@@ -9,6 +9,7 @@ add_library(aegis-crypto
     src/hkdf_sha256.cpp
     src/hybrid_key_schedule.cpp
     src/hop_key.cpp
+    src/ml_dsa_65.cpp
     src/ml_kem_768.cpp
     src/onion_layer.cpp
     src/x25519.cpp
@@ -46,6 +47,15 @@ add_executable(aegis-ed25519-test
 )
 
 target_link_libraries(aegis-ed25519-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
+add_executable(aegis-ml-dsa-65-test
+    tests/ml_dsa_65_test.cpp
+)
+
+target_link_libraries(aegis-ml-dsa-65-test
     PRIVATE
         AegisRoute::Crypto
 )
@@ -149,6 +159,10 @@ if(BUILD_TESTING)
     add_test(
         NAME aegis-ed25519-test
         COMMAND aegis-ed25519-test
+    )
+    add_test(
+        NAME aegis-ml-dsa-65-test
+        COMMAND aegis-ml-dsa-65-test
     )
     add_test(
         NAME aegis-ml-kem-768-test
