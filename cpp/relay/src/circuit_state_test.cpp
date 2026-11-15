@@ -37,6 +37,108 @@ int main()
 
     bool all_passed{true};
 
+    // Authenticated hybrid handshake state-machine tests.
+    using aegis::relay::HandshakeState;
+
+    CircuitState handshake{};
+
+    all_passed &=
+        expect(
+            handshake.handshake_state ==
+                HandshakeState::created,
+            "new handshake starts in created state"
+        );
+
+    all_passed &=
+        expect(
+            !handshake.transition_handshake(
+                HandshakeState::established),
+            "handshake cannot skip directly to established"
+        );
+
+    all_passed &=
+        expect(
+            handshake.transition_handshake(
+                HandshakeState::hybrid_handshake_pending),
+            "hybrid handshake can begin"
+        );
+
+    all_passed &=
+        expect(
+            !handshake.transition_handshake(
+                HandshakeState::hybrid_handshake_pending),
+            "duplicate handshake transition is rejected"
+        );
+
+    all_passed &=
+        expect(
+            handshake.transition_handshake(
+                HandshakeState::relay_identity_verified),
+            "relay identity verification state is accepted"
+        );
+
+    all_passed &=
+        expect(
+            handshake.transition_handshake(
+                HandshakeState::key_confirmation_pending),
+            "key confirmation can become pending"
+        );
+
+    all_passed &=
+        expect(
+            handshake.transition_handshake(
+                HandshakeState::established),
+            "verified handshake reaches established state"
+        );
+
+    all_passed &=
+        expect(
+            handshake.handshake_state ==
+                HandshakeState::established,
+            "established handshake state is preserved"
+        );
+
+    all_passed &=
+        expect(
+            !handshake.transition_handshake(
+                HandshakeState::failed),
+            "established handshake cannot revert to failed"
+        );
+
+    CircuitState failed_handshake{};
+
+    all_passed &=
+        expect(
+            failed_handshake.transition_handshake(
+                HandshakeState::hybrid_handshake_pending),
+            "second handshake can begin"
+        );
+
+    all_passed &=
+        expect(
+            failed_handshake.transition_handshake(
+                HandshakeState::failed),
+            "pending handshake can fail"
+        );
+
+    all_passed &=
+        expect(
+            !failed_handshake.transition_handshake(
+                HandshakeState::established) &&
+            !failed_handshake.transition_handshake(
+                HandshakeState::hybrid_handshake_pending) &&
+            !failed_handshake.transition_handshake(
+                HandshakeState::failed),
+            "failed handshake cannot recover or repeat failure"
+        );
+
+    all_passed &=
+        expect(
+            failed_handshake.handshake_state ==
+                HandshakeState::failed,
+            "failed handshake remains failed"
+        );
+
     CircuitStateTable table{};
 
     all_passed &=

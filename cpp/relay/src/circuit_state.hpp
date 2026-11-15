@@ -19,6 +19,16 @@ enum class ExtensionState
     established
 };
 
+enum class HandshakeState
+{
+    created,
+    hybrid_handshake_pending,
+    relay_identity_verified,
+    key_confirmation_pending,
+    established,
+    failed
+};
+
 struct DownstreamCircuit
 {
     std::string relay_id{};
@@ -37,7 +47,61 @@ struct CircuitState
 
     aegis::crypto::HopKey hop_key{};
 
+    // New authenticated hybrid handshake lifecycle.
+    // Legacy established flag remains during controlled migration.
+    HandshakeState handshake_state{HandshakeState::created};
+
     bool established{false};
+
+    [[nodiscard]]
+    bool transition_handshake(
+        const HandshakeState next) noexcept
+    {
+        if (next == HandshakeState::failed) {
+            if (handshake_state == HandshakeState::failed ||
+                handshake_state == HandshakeState::established) {
+                return false;
+            }
+
+            handshake_state = HandshakeState::failed;
+            return true;
+        }
+
+        bool allowed{false};
+
+        switch (handshake_state) {
+        case HandshakeState::created:
+            allowed =
+                next == HandshakeState::hybrid_handshake_pending;
+            break;
+
+        case HandshakeState::hybrid_handshake_pending:
+            allowed =
+                next == HandshakeState::relay_identity_verified;
+            break;
+
+        case HandshakeState::relay_identity_verified:
+            allowed =
+                next == HandshakeState::key_confirmation_pending;
+            break;
+
+        case HandshakeState::key_confirmation_pending:
+            allowed =
+                next == HandshakeState::established;
+            break;
+
+        case HandshakeState::established:
+        case HandshakeState::failed:
+            return false;
+        }
+
+        if (!allowed) {
+            return false;
+        }
+
+        handshake_state = next;
+        return true;
+    }
 
     [[nodiscard]]
     bool begin_extension() noexcept
