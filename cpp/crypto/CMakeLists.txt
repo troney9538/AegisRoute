@@ -9,6 +9,7 @@ add_library(aegis-crypto
     src/hkdf_sha256.cpp
     src/hybrid_key_schedule.cpp
     src/hybrid_signature.cpp
+    src/hybrid_transcript.cpp
     src/hop_key.cpp
     src/ml_dsa_65.cpp
     src/ml_kem_768.cpp
@@ -106,6 +107,15 @@ target_link_libraries(aegis-hybrid-signature-test
         AegisRoute::Crypto
 )
 
+add_executable(aegis-hybrid-transcript-test
+    tests/hybrid_transcript_test.cpp
+)
+
+target_link_libraries(aegis-hybrid-transcript-test
+    PRIVATE
+        AegisRoute::Crypto
+)
+
 add_executable(aegis-hop-key-test
     tests/hop_key_test.cpp
 )
@@ -193,6 +203,10 @@ if(BUILD_TESTING)
     add_test(
         NAME aegis-hybrid-signature-test
         COMMAND aegis-hybrid-signature-test
+    )
+    add_test(
+        NAME aegis-hybrid-transcript-test
+        COMMAND aegis-hybrid-transcript-test
     )
     add_test(
         NAME aegis-hop-key-test

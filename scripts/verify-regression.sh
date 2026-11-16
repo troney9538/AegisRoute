@@ -4,7 +4,16 @@ set -euo pipefail
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${SOURCE_DIR}/build"
-EXPECTED_TESTS=25
+MANIFEST="${SOURCE_DIR}/scripts/expected-tests.txt"
+
+if [ ! -f "${MANIFEST}" ]; then
+    echo "FAIL: Expected test manifest is missing."
+    exit 1
+fi
+
+EXPECTED_TESTS="$(
+    grep -cve '^[[:space:]]*$' "${MANIFEST}"
+)"
 
 echo "=== AEGISROUTE REGRESSION GATE ==="
 
@@ -47,7 +56,7 @@ fi
 echo
 echo "=== VERIFY REGISTERED TEST IDENTITIES ==="
 
-manifest="${SOURCE_DIR}/scripts/expected-tests.txt"
+manifest="${MANIFEST}"
 
 if [ ! -f "${manifest}" ]; then
     echo "FAIL: Expected test manifest is missing."
@@ -70,8 +79,8 @@ expected = [
     if line.strip()
 ]
 
-if len(expected) != 25 or len(set(expected)) != 25:
-    print("FAIL: Expected test manifest must contain 25 unique names.")
+if not expected or len(set(expected)) != len(expected):
+    print("FAIL: Expected test manifest must contain unique names.")
     sys.exit(1)
 
 result = subprocess.run(
@@ -101,7 +110,7 @@ if expected_counts != registered_counts:
 
     sys.exit(1)
 
-print("TEST IDENTITIES: PASS (25/25)")
+print(f"TEST IDENTITIES: PASS ({len(expected)}/{len(expected)})")
 PYTHON
 then
     exit 1

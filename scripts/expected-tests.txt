@@ -14,6 +14,7 @@ aegis-x25519-test
 aegis-hkdf-sha256-test
 aegis-hybrid-key-schedule-test
 aegis-hybrid-signature-test
+aegis-hybrid-transcript-test
 aegis-hop-key-test
 aegis-hop-crypto-test
 aegis-onion-layer-test
