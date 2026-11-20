@@ -146,3 +146,105 @@ protected decrypted payloads.
 
 AegisRoute is intended for controlled cybersecurity and cryptography research
 inside an isolated, user-owned laboratory environment.
+
+## SQLite Persistent Security-State Storage
+
+AegisRoute includes experimental SQLite persistence for control-plane
+security state, including health-report replay protection, epoch
+history, and relay authorization.
+
+The subsystem uses C++23 and SQLite3.
+
+### Database Schema
+
+- V1: Initial persistent health-report replay state.
+- V2: Adds epoch-history and relay-authorization structures.
+
+V1-to-V2 migration is explicit. Provisioning does not automatically
+migrate an existing database.
+
+### Storage Security Policy
+
+Database provisioning and migration require an explicitly supplied
+storage-policy configuration file.
+
+The configuration loader enforces:
+
+- An absolute, normalized configuration path.
+- Root-owned configuration directories and path ancestors.
+- A root-owned regular configuration file.
+- Rejection of symbolic links in the configuration path.
+- Rejection of group- or other-writable configuration files and
+  path ancestors.
+- Exactly one hard link for the configuration file.
+- A maximum configuration size of 16 KiB.
+- A database-owner UID matching the process effective UID.
+
+Supported configuration directives:
+
+- database_owner_uid (required)
+- trusted_administrator_uid (optional)
+- approved_administrative_path (repeatable)
+
+Approved administrative paths require a trusted administrator UID.
+
+The configuration must be installed and protected by an authorized
+administrator. The database service account must not be able to
+modify the configuration.
+
+### Database Provisioning
+
+CMake target: aegis-db-provision
+
+Command syntax:
+
+    aegis-db-provision --config /absolute/path/storage-policy.conf --create /absolute/path/replay.db
+
+The process must execute under the UID authorized by the storage
+policy.
+
+### Explicit Database Migration
+
+CMake target: aegis-db-migrate
+
+Command syntax:
+
+    aegis-db-migrate --config /absolute/path/storage-policy.conf --migrate /absolute/path/replay.db
+
+Migration must occur only during an authorized maintenance operation,
+after application compatibility has been verified and an appropriate
+database backup has been preserved.
+
+Do not migrate an operational V1 database while its controller still
+requires the V1 schema.
+
+### SQLite Integration Validation
+
+The configuration-driven provisioner and migrator have been tested
+in isolated laboratory environments.
+
+Completed validation includes:
+
+- Strict C++23 compilation through the project CMake configuration.
+- Storage-policy parser and filesystem security rejection tests.
+- Rejection of untrusted, mismatched-UID, symbolic-link, and
+  group/other-writable configuration files.
+- Provisioning of disposable V1 SQLite databases.
+- Explicit V1-to-V2 migration.
+- Preservation of three synthetic replay-state records.
+- SQLite integrity verification.
+- Verification of required V2 tables and index.
+- Verification of database ownership and mode 0600.
+
+These tests do not establish production readiness or comprehensive
+security assurance.
+
+The isolated CMake configuration registers 29 CTest tests.
+The complete CMake project was successfully built, and all 29
+registered regression tests passed with zero failures.
+
+The SQLite-specific security, provisioning, and migration checks
+were performed separately and are not included in the 29 CTest tests.
+
+The operational controller database remains on V1 pending a separately
+authorized compatibility review and migration.
