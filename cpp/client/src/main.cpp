@@ -1,3 +1,16 @@
+#include <aegis/crypto/hybrid_confirmation_v2.hpp>
+#include <aegis/crypto/hybrid_signature.hpp>
+#include <aegis/crypto/hybrid_transcript.hpp>
+#include <aegis/protocol/circuit_create_v2.hpp>
+#include <aegis/protocol/circuit_created_v2.hpp>
+#include <aegis/protocol/constants.hpp>
+
+#include <algorithm>
+#include <cstdlib>
+#include <fstream>
+#include <sys/time.h>
+
+#include <aegis/control/controller_policy_client.hpp>
 #include <aegis/common/version.hpp>
 #include <aegis/crypto/cell_crypto_context.hpp>
 #include <aegis/crypto/hop_key.hpp>
@@ -184,9 +197,9 @@ bool receive_cell(
 
 struct RelayEndpoint
 {
-    std::string_view address{};
+    std::string address{};
     int port{0};
-    std::string_view relay_id{};
+    std::string relay_id{};
 };
 
 [[nodiscard]]
@@ -255,6 +268,143 @@ bool connect_to_endpoint(
 }
 
 [[nodiscard]]
+bool establish_hybrid_hop(
+    const RelayEndpoint& endpoint,
+    aegis::common::CircuitId circuit_id,
+    aegis::common::SequenceNumber sequence,
+    const char* trust_directory,
+    aegis::crypto::HopKey& hop_key)
+{
+    using namespace aegis::crypto;
+    using namespace aegis::protocol;
+    using Sender = HybridConfirmationSender;
+
+    const auto& relay_id = endpoint.relay_id;
+    if (*trust_directory == '\0' || relay_id.empty() || relay_id.size() > 32 ||
+        relay_id.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+            != std::string::npos) {
+        return false;
+    }
+
+    HybridPublicKeys trusted{};
+    std::ifstream pin(
+        std::string(trust_directory) + "/" + relay_id + ".pub",
+        std::ios::binary);
+    if (!pin.read(reinterpret_cast<char*>(trusted.ed25519.data()),
+                  trusted.ed25519.size()) ||
+        !pin.read(reinterpret_cast<char*>(trusted.ml_dsa_65.data()),
+                  trusted.ml_dsa_65.size())) {
+        return false;
+    }
+    char extra{};
+    if (pin.get(extra) || !pin.eof() || pin.bad())
+        return false;
+
+    const auto exchange = [&](MessageType request_type, MessageType reply_type,
+                              std::span<const std::uint8_t> payload,
+                              Cell& reply) {
+        Cell request{};
+        request.header.protocol_version = hybrid_protocol_version;
+        request.header.message_type = request_type;
+        request.header.circuit_id = circuit_id;
+        request.header.sequence_number = sequence;
+        request.payload.assign(payload.begin(), payload.end());
+        const auto wire = serialize_cell(request);
+        if (!wire.success())
+            return false;
+
+        int fd{-1};
+        if (!connect_to_endpoint(endpoint, fd))
+            return false;
+        struct CloseSocket {
+            int fd;
+            ~CloseSocket() { ::close(fd); }
+        } socket{fd};
+
+        const timeval timeout{3, 0};
+        return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                            &timeout, sizeof(timeout)) == 0 &&
+            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
+                         &timeout, sizeof(timeout)) == 0 &&
+            send_all(fd, wire.bytes.data(), wire.bytes.size()) &&
+            receive_cell(fd, reply) &&
+            reply.header.protocol_version == hybrid_protocol_version &&
+            reply.header.message_type == reply_type &&
+            reply.header.circuit_id == circuit_id &&
+            reply.header.sequence_number == sequence;
+    };
+
+    X25519KeyPair x25519{};
+    MlKem768KeyPair kem{};
+    if (!x25519_generate_key_pair(x25519) ||
+        !ml_kem_768_generate_key_pair(kem)) {
+        return false;
+    }
+
+    const CircuitCreateV2Payload create{x25519.public_key, kem.public_key};
+    const auto request_bytes = serialize_circuit_create_v2(create);
+    Cell created{};
+    CircuitCreatedV2Payload reply{};
+    if (!exchange(MessageType::circuit_create, MessageType::circuit_created,
+                  request_bytes, created) ||
+        !deserialize_circuit_created_v2(created.payload, reply)) {
+        return false;
+    }
+
+    const HybridHandshakeTranscript transcript{
+        hybrid_protocol_version, circuit_id, relay_id,
+        x25519.public_key, reply.relay_x25519_public_key,
+        kem.public_key, reply.ml_kem_768_ciphertext
+    };
+    const HybridSignature signature{reply.ed25519_signature, reply.ml_dsa_65_signature};
+    HybridTranscriptHash hash{};
+    X25519SharedSecret x25519_secret{};
+    MlKem768SharedSecret kem_secret{};
+    HkdfSha256Key confirmation_key{};
+    if (!compute_hybrid_transcript_hash_v2(transcript, hash) ||
+        !hybrid_verify(trusted, hash, signature) ||
+        !x25519_derive_shared_secret(
+            x25519.private_key, reply.relay_x25519_public_key, x25519_secret) ||
+        !ml_kem_768_decapsulate(
+            kem.private_key, reply.ml_kem_768_ciphertext, kem_secret) ||
+        !derive_hybrid_confirmation_key_v2(
+            x25519_secret, kem_secret, hash, confirmation_key)) {
+        return false;
+    }
+
+    const std::span<const std::uint8_t, 32> key_bytes{
+        confirmation_key.data(), confirmation_key.size()};
+    HybridConfirmationTagV2 client_tag{};
+    HybridTrafficKeys traffic_keys{};
+    if (!verify_hybrid_confirmation_v2(
+            key_bytes, hash, Sender::relay, reply.relay_confirmation) ||
+        !make_hybrid_confirmation_v2(key_bytes, hash, Sender::client, client_tag) ||
+        !derive_hybrid_traffic_keys_v2(
+            x25519_secret, kem_secret, hash, circuit_id, relay_id, traffic_keys)) {
+        return false;
+    }
+
+    Cell confirmed{};
+    HybridConfirmationTagV2 acknowledgment{};
+    if (!exchange(MessageType::circuit_confirm, MessageType::circuit_confirmed,
+                  client_tag, confirmed) ||
+        confirmed.payload.size() != acknowledgment.size()) {
+        return false;
+    }
+    std::copy(confirmed.payload.begin(), confirmed.payload.end(), acknowledgment.begin());
+    if (!verify_hybrid_confirmation_v2(
+            key_bytes, hash, Sender::relay_acknowledgment, acknowledgment)) {
+        return false;
+    }
+
+    static_assert(sizeof(HopKey) == hkdf_sha256_key_size);
+    std::copy_n(traffic_keys.forward_key.data(), traffic_keys.forward_key.size(),
+                hop_key.data());
+    std::cout << relay_id << ": hybrid circuit " << circuit_id << " confirmed\n";
+    return true;
+}
+
 bool establish_hop(
     const RelayEndpoint& endpoint,
     const aegis::common::CircuitId circuit_id,
@@ -262,6 +412,15 @@ bool establish_hop(
     aegis::crypto::HopKey& hop_key)
 {
     using namespace aegis::protocol;
+
+    if (const char* trust_directory = std::getenv("AEGIS_HYBRID_TRUST_DIR")) {
+        if (!establish_hybrid_hop(
+                endpoint, circuit_id, sequence, trust_directory, hop_key)) {
+            std::cerr << endpoint.relay_id << ": required hybrid handshake failed\n";
+            return false;
+        }
+        return true;
+    }
 
     aegis::crypto::X25519KeyPair
         client_key_pair{};
@@ -417,6 +576,7 @@ bool establish_hop(
         return false;
     }
 
+    client_key_pair.private_key.clear();
     hop_key = std::move(candidate_key);
 
     std::cout
@@ -672,63 +832,72 @@ int main(int argc, char* argv[])
     constexpr aegis::common::SequenceNumber
         data_sequence{2};
 
-    RelayEndpoint a1{
-        "127.0.0.1",
-        7101,
-        "A1"
+    std::vector<RelayEndpoint> route{
+        {"127.0.0.1", 7101, "A1"},
+        {"127.0.0.1", 7102, "A2"},
+        {"127.0.0.1", 7103, "A3"},
     };
 
-    RelayEndpoint a2{
-        "127.0.0.1",
-        7102,
-        "A2"
-    };
+    if (argc >= 4 && std::string_view{argv[1]} == "--route") {
+        route.clear();
+        try {
+            const std::string id{argv[2]};
+            std::size_t consumed{};
+            const auto parsed_id = std::stoull(id, &consumed, 10);
+            if (id.find_first_not_of("0123456789") != std::string::npos ||
+                consumed != id.size() || parsed_id == 0) {
+                throw std::invalid_argument{"invalid circuit ID"};
+            }
+            circuit_id = parsed_id;
 
-    RelayEndpoint a3{
-        "127.0.0.1",
-        7103,
-        "A3"
-    };
+            for (int index = 3; index < argc; ++index) {
+                const std::string spec{argv[index]};
+                const auto first = spec.find(',');
+                const auto last = spec.rfind(',');
+                if (first == std::string::npos || first == last ||
+                    first == 0 || last <= first + 1 || last + 1 == spec.size() ||
+                    spec.find(',', first + 1) != last) {
+                    throw std::invalid_argument{"expected RELAY_ID,IPv4,PORT"};
+                }
 
-    if (argc == 2 || argc == 3) {
+                const auto address = spec.substr(first + 1, last - first - 1);
+                in_addr ipv4{};
+                if (::inet_pton(AF_INET, address.c_str(), &ipv4) != 1) {
+                    throw std::invalid_argument{"invalid relay IPv4 address"};
+                }
+                const auto port_text = spec.substr(last + 1);
+                const auto port = std::stoi(port_text, &consumed, 10);
+                if (port_text.find_first_not_of("0123456789") != std::string::npos ||
+                    consumed != port_text.size() || port < 1 || port > 65535) {
+                    throw std::invalid_argument{"invalid relay port"};
+                }
+                route.push_back({address, port, spec.substr(0, first)});
+            }
+        }
+        catch (const std::exception& error) {
+            std::cerr << "Invalid route: " << error.what() << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+    else if (argc == 2 || argc == 3) {
         const std::string_view mode{argv[1]};
 
         if (mode == "--container") {
-            a1.address = "10.60.20.11";
-            a1.port = 7000;
-
-            a2.address = "10.60.20.12";
-            a2.port = 7000;
-
-            a3.address = "10.60.20.13";
-            a3.port = 7000;
+            route = {{"10.60.20.11", 7000, "A1"},
+                     {"10.60.20.12", 7000, "A2"},
+                     {"10.60.20.13", 7000, "A3"}};
         }
         else if (mode == "--router-test") {
-            /*
-             * Engineering integration mode:
-             *
-             * Client -> Router-Test -> A1 -> A2 -> A3
-             *
-             * A1 circuit establishment and RELAY_DATA enter
-             * through the keyless application-layer router.
-             * A2/A3 circuit establishment remains direct for
-             * this intermediate integration test.
-             */
-            a1.address = "127.0.0.1";
-            a1.port = 7201;
-
-            a2.address = "10.60.20.12";
-            a2.port = 7000;
-
-            a3.address = "10.60.20.13";
-            a3.port = 7000;
+            // Only A1 is reached through the keyless application router.
+            route = {{"127.0.0.1", 7201, "A1"},
+                     {"10.60.20.12", 7000, "A2"},
+                     {"10.60.20.13", 7000, "A3"}};
         }
         else {
-            std::cerr
-                << "Usage: "
-                << argv[0]
-                << " [--container|--router-test] [circuit-id]\n";
-
+            std::cerr << "Usage: " << argv[0]
+                      << " [--container|--router-test] [circuit-id]\n"
+                      << "       " << argv[0]
+                      << " --route CIRCUIT_ID RELAY_ID,IPv4,PORT...\n";
             return EXIT_FAILURE;
         }
 
@@ -774,45 +943,54 @@ int main(int argc, char* argv[])
         << " client "
         << aegis::common::project_version
         << '\n'
-        << "Three-hop circuit: "
-        << a1.relay_id
-        << " -> "
-        << a2.relay_id
-        << " -> "
-        << a3.relay_id
-        << '\n'
-        << "Circuit ID: "
-        << circuit_id
-        << '\n';
+        << (route.size() == 3 ? "Three-hop circuit: " : "Circuit: ");
+    for (std::size_t index = 0; index < route.size(); ++index) {
+        std::cout << (index == 0 ? "" : " -> ") << route[index].relay_id;
+    }
+    std::cout << "\nCircuit ID: " << circuit_id << '\n';
 
-    aegis::crypto::HopKey key_a1{};
-    aegis::crypto::HopKey key_a2{};
-    aegis::crypto::HopKey key_a3{};
 
-    if (!establish_hop(
-            a1,
-            circuit_id,
-            handshake_sequence,
-            key_a1) ||
-        !establish_hop(
-            a2,
-            circuit_id,
-            handshake_sequence,
-            key_a2) ||
-        !establish_hop(
-            a3,
-            circuit_id,
-            handshake_sequence,
-            key_a3)) {
+    // AEGIS_POLICY_GATE_15B1
+    // Mandatory authorization before any normal-path relay handshake.
+    // This is an interim client-side gate, not Controller enforcement.
+    std::vector<std::string> policy_relay_ids;
+    policy_relay_ids.reserve(route.size());
 
+    for (const auto& endpoint : route) {
+        policy_relay_ids.push_back(endpoint.relay_id);
+    }
+
+    const char* policy_socket = std::getenv("AEGIS_POLICY_SOCKET");
+
+    if (policy_socket == nullptr || policy_socket[0] == '\0') {
         std::cerr
-            << "Three-hop circuit establishment failed\n";
-
+            << "Circuit denied: AEGIS_POLICY_SOCKET is not configured\n";
         return EXIT_FAILURE;
     }
 
-    std::cout
-        << "Three independent hop keys established\n";
+    const aegis::control::ControllerPolicyClient policy{
+        policy_socket
+    };
+
+    if (!policy.approve(policy_relay_ids)) {
+        std::cerr
+            << "Circuit denied: Policy did not approve the route\n";
+        return EXIT_FAILURE;
+    }
+
+    std::cout << "Route authorized by Policy (AGP2)\n";
+
+    std::vector<aegis::crypto::HopKey> keys(route.size());
+    for (std::size_t index = 0; index < route.size(); ++index) {
+        if (!establish_hop(route[index], circuit_id, handshake_sequence, keys[index])) {
+            std::cerr << "Circuit establishment failed at " << route[index].relay_id << '\n';
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (route.size() == 3) {
+        std::cout << "Three independent hop keys established\n";
+    }
 
     constexpr std::string_view test_message{
         "AEGISROUTE TEST MESSAGE 001"
@@ -826,95 +1004,30 @@ int main(int argc, char* argv[])
             test_message.size()
         };
 
-    /*
-     * Build onion in reverse route order:
-     *
-     * A1 {
-     *     A2 {
-     *         A3 {
-     *             MESSAGE
-     *         }
-     *     }
-     * }
-     */
-
-    aegis::crypto::SerializedOnionLayer
-        serialized_a3{};
-
-    if (!build_onion_layer(
-            key_a3,
-            a3.relay_id,
-            circuit_id,
-            data_sequence,
-            message_bytes,
-            serialized_a3)) {
-
-        std::cerr
-            << "Failed to construct A3 onion layer\n";
-
-        return EXIT_FAILURE;
+    aegis::crypto::SerializedOnionLayer onion{};
+    auto plaintext = message_bytes;
+    for (std::size_t count = route.size(); count > 0; --count) {
+        const auto index = count - 1;
+        aegis::crypto::SerializedOnionLayer layer{};
+        if (!build_onion_layer(keys[index], route[index].relay_id, circuit_id,
+                              data_sequence, plaintext, layer)) {
+            std::cerr << "Failed to construct onion layer for " << route[index].relay_id << '\n';
+            return EXIT_FAILURE;
+        }
+        onion = std::move(layer);
+        plaintext = onion;
     }
 
-    aegis::crypto::SerializedOnionLayer
-        serialized_a2{};
+    std::cout << (route.size() == 3 ? "Three-layer onion constructed\n" : "Onion constructed\n")
+              << "Application plaintext bytes: " << test_message.size()
+              << "\nOuter onion payload bytes: " << onion.size()
+              << "\nSending outer layer only to " << route.front().relay_id << '\n';
 
-    if (!build_onion_layer(
-            key_a2,
-            a2.relay_id,
-            circuit_id,
-            data_sequence,
-            serialized_a3,
-            serialized_a2)) {
-
-        std::cerr
-            << "Failed to construct A2 onion layer\n";
-
+    if (!send_relay_data(route.front(), circuit_id, data_sequence, std::move(onion))) {
+        std::cerr << "RELAY_DATA send failed\n";
         return EXIT_FAILURE;
     }
-
-    aegis::crypto::SerializedOnionLayer
-        serialized_a1{};
-
-    if (!build_onion_layer(
-            key_a1,
-            a1.relay_id,
-            circuit_id,
-            data_sequence,
-            serialized_a2,
-            serialized_a1)) {
-
-        std::cerr
-            << "Failed to construct A1 onion layer\n";
-
-        return EXIT_FAILURE;
-    }
-
-    std::cout
-        << "Three-layer onion constructed\n"
-        << "Application plaintext bytes: "
-        << test_message.size()
-        << '\n'
-        << "Outer onion payload bytes: "
-        << serialized_a1.size()
-        << '\n'
-        << "Sending outer layer only to "
-        << a1.relay_id
-        << '\n';
-
-    if (!send_relay_data(
-            a1,
-            circuit_id,
-            data_sequence,
-            std::move(serialized_a1))) {
-
-        std::cerr
-            << "Three-hop RELAY_DATA send failed\n";
-
-        return EXIT_FAILURE;
-    }
-
-    std::cout
-        << "Three-hop encrypted RELAY_DATA sent\n";
-
+    std::cout << (route.size() == 3 ? "Three-hop encrypted RELAY_DATA sent\n"
+                                   : "Encrypted RELAY_DATA sent\n");
     return EXIT_SUCCESS;
 }

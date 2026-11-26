@@ -1,0 +1,56 @@
+# AegisRoute Control Plane Trust
+# Fedora 45 multi-stage container build.
+
+FROM registry.fedoraproject.org/fedora:45 AS builder
+
+RUN dnf -y install \
+        gcc-c++ \
+        cmake \
+        openssl-devel \
+        sqlite-devel \
+    && dnf clean all
+
+WORKDIR /src
+
+COPY CMakeLists.txt /src/CMakeLists.txt
+COPY cpp /src/cpp
+
+RUN cmake \
+        -S /src \
+        -B /src/build \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_TESTING=OFF \
+    && cmake \
+        --build /src/build \
+        --target aegis-trust \
+        -j2
+
+FROM registry.fedoraproject.org/fedora:45 AS runtime
+
+RUN groupadd --gid 10001 aegis \
+    && useradd \
+        --uid 10001 \
+        --gid 10001 \
+        --no-create-home \
+        --shell /sbin/nologin \
+        aegis
+
+COPY --from=builder \
+    /src/build/cpp/trust/aegis-trust \
+    /usr/local/bin/aegis-trust
+
+RUN install -d -o root -g root -m 0755 \
+        /etc/aegisroute \
+        /var/lib/aegisroute \
+        /run/aegisroute \
+    && install -d -o 10001 -g 10001 -m 0700 \
+        /var/lib/aegisroute/trust \
+        /run/aegisroute/trust
+
+COPY --chown=0:0 --chmod=0644 \
+    containers/trust/trust-storage-policy.conf \
+    /etc/aegisroute/trust-storage-policy.conf
+
+USER aegis
+
+ENTRYPOINT ["/usr/local/bin/aegis-trust"]

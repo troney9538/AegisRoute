@@ -1,4 +1,5 @@
 #include <aegis/persistence/replay_schema_v2.hpp>
+#include <aegis/persistence/replay_schema_v3.hpp>
 #include <aegis/persistence/managed_sqlite_connection.hpp>
 #include <aegis/persistence/sqlite_file_validation.hpp>
 #include <aegis/persistence/sqlite_open_flags.hpp>
@@ -390,6 +391,126 @@ bool verify_schema_v2(sqlite3* db)
         closed;
 }
 
+bool verify_schema_v3(sqlite3* db)
+{
+    if (db == nullptr ||
+        !verify_integer_pragma(
+            db, "PRAGMA user_version;", 3)) {
+        return false;
+    }
+
+    sqlite3* reference = nullptr;
+
+    if (sqlite3_open_v2(
+            ":memory:",
+            &reference,
+            SQLITE_OPEN_READWRITE |
+                SQLITE_OPEN_CREATE |
+                SQLITE_OPEN_MEMORY,
+            nullptr) != SQLITE_OK) {
+        if (reference != nullptr)
+            sqlite3_close(reference);
+        return false;
+    }
+
+    const auto close_reference = [&]() {
+        return sqlite3_close(reference) == SQLITE_OK;
+    };
+
+    // Build the expected V3 schema from canonical V1,
+    // V2, and V3 definitions.
+    // Retain exact sqlite_master comparison below.
+    const std::string v1(replay_schema_v1);
+
+    const std::string v2(replay_schema_v2_migration);
+    const std::string v3(replay_schema_v3_migration);
+
+    if (sqlite3_exec(
+            reference, v1.c_str(),
+            nullptr, nullptr, nullptr) != SQLITE_OK ||
+        sqlite3_exec(
+            reference, v2.c_str(),
+            nullptr, nullptr, nullptr) != SQLITE_OK ||
+        sqlite3_exec(
+            reference, v3.c_str(),
+            nullptr, nullptr, nullptr) != SQLITE_OK) {
+        (void)close_reference();
+        return false;
+    }
+
+    constexpr const char* query =
+        "SELECT type, name, sql "
+        "FROM sqlite_master "
+        "WHERE name NOT LIKE 'sqlite_%' "
+        "ORDER BY type, name;";
+
+    sqlite3_stmt* actual = nullptr;
+    sqlite3_stmt* expected = nullptr;
+
+    if (sqlite3_prepare_v2(
+            db, query, -1, &actual, nullptr) != SQLITE_OK ||
+        sqlite3_prepare_v2(
+            reference, query, -1,
+            &expected, nullptr) != SQLITE_OK) {
+        if (actual != nullptr)
+            sqlite3_finalize(actual);
+        if (expected != nullptr)
+            sqlite3_finalize(expected);
+        (void)close_reference();
+        return false;
+    }
+
+    bool valid = true;
+    int objects = 0;
+
+    while (true) {
+        const int actual_rc = sqlite3_step(actual);
+        const int expected_rc = sqlite3_step(expected);
+
+        if (actual_rc == SQLITE_DONE &&
+            expected_rc == SQLITE_DONE) {
+            break;
+        }
+
+        if (actual_rc != SQLITE_ROW ||
+            expected_rc != SQLITE_ROW) {
+            valid = false;
+            break;
+        }
+
+        ++objects;
+
+        for (int column = 0; column < 3; ++column) {
+            const auto* a =
+                sqlite3_column_text(actual, column);
+            const auto* e =
+                sqlite3_column_text(expected, column);
+
+            if (a == nullptr || e == nullptr ||
+                std::string_view(
+                    reinterpret_cast<const char*>(a)) !=
+                std::string_view(
+                    reinterpret_cast<const char*>(e))) {
+                valid = false;
+                break;
+            }
+        }
+
+        if (!valid)
+            break;
+    }
+
+    const int actual_final = sqlite3_finalize(actual);
+    const int expected_final = sqlite3_finalize(expected);
+    const bool closed = close_reference();
+
+    return valid &&
+        objects == 23 &&
+        actual_final == SQLITE_OK &&
+        expected_final == SQLITE_OK &&
+        closed;
+}
+
 
 } // namespace
 
@@ -411,7 +532,8 @@ SqliteInitializationResult ManagedSqliteConnection::initialize(
 )
 {
     if (expected_schema_version != 1 &&
-        expected_schema_version != 2) {
+        expected_schema_version != 2 &&
+        expected_schema_version != 3) {
         return SqliteInitializationResult::schema_invalid;
     }
 
@@ -484,7 +606,9 @@ SqliteInitializationResult ManagedSqliteConnection::initialize(
     const bool schema_valid =
         expected_schema_version == 1
             ? verify_schema(database_)
-            : verify_schema_v2(database_);
+            : expected_schema_version == 2
+                ? verify_schema_v2(database_)
+                : verify_schema_v3(database_);
 
     if (!schema_valid) {
         return fail(

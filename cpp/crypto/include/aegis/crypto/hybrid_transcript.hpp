@@ -53,4 +53,18 @@ bool compute_hybrid_transcript_hash(
     HybridTranscriptHash& transcript_hash
 );
 
+// Version 2 transcript hashing interface.
+//
+// This is a separate protocol operation from the
+// historical Version 1 transcript hash.
+//
+// Version 2 canonical hashing is implemented and regression-tested.
+// This function alone does not authenticate or complete a handshake.
+// Runtime integration requires relay authentication and key confirmation.
+[[nodiscard]]
+bool compute_hybrid_transcript_hash_v2(
+    const HybridHandshakeTranscript& transcript,
+    HybridTranscriptHash& transcript_hash
+);
+
 } // namespace aegis::crypto

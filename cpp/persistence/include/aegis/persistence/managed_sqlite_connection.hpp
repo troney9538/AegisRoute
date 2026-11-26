@@ -66,6 +66,8 @@ public:
     // Explicit schema-version selection.
     // Version 1 retains legacy behavior.
     // Version 2 requires the V2 authorization schema.
+    // Version 3 additionally requires the exact V3
+    // trusted-reporter credential lifecycle schema.
     [[nodiscard]]
     SqliteInitializationResult initialize(
         std::string_view database_path,

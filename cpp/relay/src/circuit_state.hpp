@@ -1,8 +1,10 @@
 #pragma once
 
+#include <aegis/crypto/hybrid_confirmation_v2.hpp>
+#include <chrono>
+
 #include <aegis/common/types.hpp>
 #include <aegis/crypto/hop_key.hpp>
-#include <aegis/crypto/x25519.hpp>
 
 #include <cstddef>
 #include <optional>
@@ -35,6 +37,28 @@ struct DownstreamCircuit
     aegis::common::CircuitId circuit_id{0};
 };
 
+struct PendingHybridConfirmation
+{
+    using Clock = std::chrono::steady_clock;
+
+    aegis::common::SequenceNumber sequence{0};
+    Clock::time_point expires_at{};
+    aegis::crypto::HybridConfirmationTagV2 expected_client_tag{};
+    aegis::crypto::HybridConfirmationTagV2 acknowledgment{};
+
+    [[nodiscard]]
+    bool matches(aegis::common::SequenceNumber received_sequence,
+                 std::span<const std::uint8_t> received_tag,
+                 Clock::time_point now) const noexcept
+    {
+        return now < expires_at &&
+            received_sequence == sequence &&
+            received_tag.size() == expected_client_tag.size() &&
+            CRYPTO_memcmp(received_tag.data(), expected_client_tag.data(),
+                          expected_client_tag.size()) == 0;
+    }
+};
+
 struct CircuitState
 {
     aegis::common::CircuitId circuit_id{0};
@@ -43,7 +67,6 @@ struct CircuitState
 
     ExtensionState extension_state{ExtensionState::idle};
 
-    aegis::crypto::X25519KeyPair ephemeral_key_pair{};
 
     aegis::crypto::HopKey hop_key{};
 
@@ -52,6 +75,7 @@ struct CircuitState
     HandshakeState handshake_state{HandshakeState::created};
 
     bool established{false};
+    std::optional<PendingHybridConfirmation> pending_hybrid{};
 
     [[nodiscard]]
     bool transition_handshake(
@@ -184,6 +208,23 @@ public:
         }
 
         return &iterator->second;
+    }
+
+    [[nodiscard]]
+    std::size_t prune_pending(PendingHybridConfirmation::Clock::time_point now)
+    {
+        std::size_t remaining = 0;
+        for (auto iterator = circuits_.begin(); iterator != circuits_.end();) {
+            const auto& pending = iterator->second.pending_hybrid;
+            if (pending && now >= pending->expires_at) {
+                iterator = circuits_.erase(iterator);
+            } else {
+                if (pending)
+                    ++remaining;
+                ++iterator;
+            }
+        }
+        return remaining;
     }
 
     [[nodiscard]]

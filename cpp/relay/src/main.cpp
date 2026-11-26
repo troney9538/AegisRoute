@@ -1,5 +1,13 @@
+#include "circuit_retirement.hpp"
 #include "circuit_state.hpp"
+#include "hybrid_create_v2.hpp"
+
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include "tcp_connect.hpp"
+#include "tcp_endpoint.hpp"
 
 #include <aegis/common/version.hpp>
 #include <aegis/crypto/cell_crypto_context.hpp>
@@ -29,6 +37,7 @@
 #include <netinet/in.h>
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <unistd.h>
 
 namespace {
@@ -36,9 +45,54 @@ namespace {
 constexpr int default_port{7000};
 constexpr std::string_view default_relay_id{"UNASSIGNED"};
 
+struct RelaySigningKeys
+{
+    aegis::crypto::Ed25519PrivateKey ed25519{};
+    aegis::crypto::MlDsa65PrivateKey ml_dsa{};
+};
+
+bool load_relay_signing_keys(const char* path, RelaySigningKeys& keys)
+{
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+
+    struct CloseFile {
+        int fd;
+        ~CloseFile() { ::close(fd); }
+    } file{fd};
+
+    struct stat info{};
+    if (::fstat(fd, &info) != 0 ||
+        !S_ISREG(info.st_mode) ||
+        info.st_uid != ::geteuid() ||
+        info.st_nlink != 1 ||
+        (info.st_mode & (S_IRWXG | S_IRWXO)) != 0 ||
+        info.st_size != static_cast<off_t>(keys.ed25519.size() + keys.ml_dsa.size())) {
+        return false;
+    }
+
+    const auto read_key = [fd](auto& key) {
+        std::size_t offset = 0;
+        while (offset < key.size()) {
+            const auto count = ::read(fd, key.data() + offset, key.size() - offset);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0)
+                return false;
+            offset += static_cast<std::size_t>(count);
+        }
+        return true;
+    };
+
+    return read_key(keys.ed25519) && read_key(keys.ml_dsa);
+}
+
 struct RelayConfig
 {
     int listen_port{default_port};
+    bool listen_ipv6{false};
+    bool listen_dual_stack{false};
     std::string relay_id{default_relay_id};
     std::string next_hop_address{};
     int next_hop_port{0};
@@ -78,6 +132,16 @@ struct RelayConfig
     for (int index = 2; index < argc; ++index) {
         const std::string_view argument{argv[index]};
 
+        if (argument == "--listen-dual-stack") {
+            config.listen_dual_stack = true;
+            continue;
+        }
+
+        if (argument == "--listen-ipv6") {
+            config.listen_ipv6 = true;
+            continue;
+        }
+
         if (argument == "--relay-id") {
             if (index + 1 >= argc) {
                 std::cerr
@@ -107,11 +171,12 @@ struct RelayConfig
             }
 
             const std::string value{argv[++index]};
-            const std::size_t separator = value.rfind(':');
 
-            if (separator == std::string::npos ||
-                separator == 0 ||
-                separator + 1 >= value.size()) {
+            aegis::relay::TcpEndpoint endpoint{};
+
+            if (!aegis::relay::parse_tcp_endpoint(
+                    value,
+                    endpoint)) {
 
                 std::cerr
                     << "Invalid next hop: "
@@ -121,26 +186,32 @@ struct RelayConfig
                 std::exit(EXIT_FAILURE);
             }
 
+            const std::size_t separator =
+                value.rfind(':');
+
             config.next_hop_address =
                 value.substr(0, separator);
 
-            try {
-                config.next_hop_port =
-                    std::stoi(value.substr(separator + 1));
-
-                if (config.next_hop_port < 1 ||
-                    config.next_hop_port > 65535) {
-
-                    throw std::out_of_range{"next-hop port"};
-                }
+            if (endpoint.family == AF_INET6) {
+                config.next_hop_address =
+                    value.substr(1, separator - 2);
             }
-            catch (const std::exception&) {
-                std::cerr
-                    << "Invalid next-hop port: "
-                    << value
-                    << '\n';
 
-                std::exit(EXIT_FAILURE);
+            if (endpoint.family == AF_INET) {
+                const auto* address =
+                    reinterpret_cast<const sockaddr_in*>(
+                        &endpoint.address);
+
+                config.next_hop_port =
+                    ntohs(address->sin_port);
+            }
+            else {
+                const auto* address =
+                    reinterpret_cast<const sockaddr_in6*>(
+                        &endpoint.address);
+
+                config.next_hop_port =
+                    ntohs(address->sin6_port);
             }
 
             continue;
@@ -259,8 +330,30 @@ bool forward_cell(
         return true;
     }
 
+    const std::string endpoint_text =
+        config.next_hop_address.find(':') !=
+                std::string::npos
+            ? "[" + config.next_hop_address + "]:" +
+                std::to_string(config.next_hop_port)
+            : config.next_hop_address + ":" +
+                std::to_string(config.next_hop_port);
+
+    aegis::relay::TcpEndpoint endpoint{};
+
+    if (!aegis::relay::parse_tcp_endpoint(
+            endpoint_text,
+            endpoint)) {
+
+        std::cerr
+            << "Forwarding failed: invalid next hop "
+            << endpoint_text
+            << '\n';
+
+        return false;
+    }
+
     const int forward_fd =
-        ::socket(AF_INET, SOCK_STREAM, 0);
+        ::socket(endpoint.family, SOCK_STREAM, 0);
 
     if (forward_fd < 0) {
         std::cerr
@@ -279,35 +372,14 @@ bool forward_cell(
         return false;
     }
 
-    sockaddr_in next_hop{};
-    next_hop.sin_family = AF_INET;
-    next_hop.sin_port =
-        htons(
-            static_cast<std::uint16_t>(
-                config.next_hop_port
-            )
-        );
-
-    const int conversion =
-        ::inet_pton(
-            AF_INET,
-            config.next_hop_address.c_str(),
-            &next_hop.sin_addr
-        );
-
-    if (conversion != 1) {
-        std::cerr
-            << "Forwarding failed: invalid IPv4 next hop "
-            << config.next_hop_address
-            << '\n';
-
-        ::close(forward_fd);
-        return false;
-    }
+    const auto* destination =
+        reinterpret_cast<const sockaddr*>(
+            &endpoint.address);
 
     if (!aegis::relay::connect_with_timeout(
             forward_fd,
-            next_hop,
+            destination,
+            endpoint.length,
             3000)) {
 
         std::cerr
@@ -355,26 +427,54 @@ bool forward_cell(
 
 bool process_connection(
     const int connection_fd,
-    const sockaddr_in& peer_address,
+    const sockaddr_storage& peer_address,
     const RelayConfig& config,
-    aegis::relay::CircuitStateTable& circuits)
+    aegis::relay::CircuitStateTable& circuits,
+    const RelaySigningKeys* signing_keys)
 {
     using namespace aegis::protocol;
 
-    char peer_ip[INET_ADDRSTRLEN]{};
+    char peer_ip[INET6_ADDRSTRLEN]{};
+    const void* address_bytes{nullptr};
+    std::uint16_t peer_port{0};
 
-    const char* converted =
-        ::inet_ntop(
-            AF_INET,
-            &peer_address.sin_addr,
+    if (peer_address.ss_family == AF_INET) {
+        const auto* ipv4 =
+            reinterpret_cast<const sockaddr_in*>(
+                &peer_address);
+
+        address_bytes = &ipv4->sin_addr;
+        peer_port = ntohs(ipv4->sin_port);
+    }
+    else if (peer_address.ss_family == AF_INET6) {
+        const auto* ipv6 =
+            reinterpret_cast<const sockaddr_in6*>(
+                &peer_address);
+
+        address_bytes = &ipv6->sin6_addr;
+        peer_port = ntohs(ipv6->sin6_port);
+    }
+
+    const char* converted{nullptr};
+
+    if (address_bytes != nullptr) {
+        converted = ::inet_ntop(
+            peer_address.ss_family,
+            address_bytes,
             peer_ip,
             sizeof(peer_ip)
         );
+    }
 
     std::cout << "Connection accepted from ";
 
     if (converted != nullptr) {
-        std::cout << peer_ip;
+        if (peer_address.ss_family == AF_INET6) {
+            std::cout << '[' << peer_ip << ']';
+        }
+        else {
+            std::cout << peer_ip;
+        }
     }
     else {
         std::cout << "<unknown>";
@@ -382,7 +482,7 @@ bool process_connection(
 
     std::cout
         << ':'
-        << ntohs(peer_address.sin_port)
+        << peer_port
         << '\n';
 
     std::array<std::uint8_t, header_size> header_bytes{};
@@ -476,6 +576,93 @@ bool process_connection(
         << '\n'
         << "Cell validation: PASS\n";
 
+    const auto pending_count = circuits.prune_pending(
+        aegis::relay::PendingHybridConfirmation::Clock::now());
+
+    if (cell.header.protocol_version == hybrid_protocol_version &&
+        cell.header.message_type == MessageType::circuit_create) {
+        constexpr std::size_t max_pending_circuits = 64;
+        const auto circuit_id = cell.header.circuit_id;
+        if (signing_keys == nullptr || pending_count >= max_pending_circuits ||
+            circuits.contains(circuit_id)) {
+            return false;
+        }
+
+        CircuitCreateV2Payload request{};
+        CircuitCreatedV2Payload reply{};
+        aegis::relay::CircuitState pending{};
+        if (!deserialize_circuit_create_v2(cell.payload, request) ||
+            !aegis::relay::prepare_hybrid_create_v2(
+                request, circuit_id, cell.header.sequence_number,
+                config.relay_id, signing_keys->ed25519, signing_keys->ml_dsa,
+                pending, reply)) {
+            return false;
+        }
+
+        Cell response{};
+        response.header.protocol_version = hybrid_protocol_version;
+        response.header.message_type = MessageType::circuit_created;
+        response.header.circuit_id = circuit_id;
+        response.header.sequence_number = cell.header.sequence_number;
+        const auto payload = serialize_circuit_created_v2(reply);
+        response.payload.assign(payload.begin(), payload.end());
+
+        const auto wire = serialize_cell(response);
+        if (!wire.success() || !circuits.insert(std::move(pending)))
+            return false;
+
+        if (!send_all(connection_fd, wire.bytes.data(), wire.bytes.size())) {
+            (void)circuits.erase(circuit_id);
+            return false;
+        }
+
+        return true;
+    }
+
+    if (cell.header.message_type == MessageType::circuit_confirm) {
+        using aegis::relay::HandshakeState;
+        using aegis::relay::PendingHybridConfirmation;
+
+        const auto circuit_id = cell.header.circuit_id;
+        auto* circuit = circuits.find(circuit_id);
+        if (cell.header.protocol_version != hybrid_protocol_version ||
+            circuit == nullptr || circuit->established ||
+            circuit->handshake_state != HandshakeState::key_confirmation_pending ||
+            !circuit->pending_hybrid) {
+            return false;
+        }
+
+        const auto now = PendingHybridConfirmation::Clock::now();
+        const auto& pending = *circuit->pending_hybrid;
+        if (now >= pending.expires_at) {
+            (void)circuits.erase(circuit_id);
+            return false;
+        }
+        if (!pending.matches(cell.header.sequence_number, cell.payload, now))
+            return false;
+
+        Cell response{};
+        response.header.protocol_version = hybrid_protocol_version;
+        response.header.message_type = MessageType::circuit_confirmed;
+        response.header.circuit_id = circuit_id;
+        response.header.sequence_number = cell.header.sequence_number;
+        response.payload.assign(
+            pending.acknowledgment.begin(), pending.acknowledgment.end());
+
+        const auto wire = serialize_cell(response);
+        if (!wire.success() ||
+            !send_all(connection_fd, wire.bytes.data(), wire.bytes.size()) ||
+            !circuit->transition_handshake(HandshakeState::established)) {
+            (void)circuits.erase(circuit_id);
+            return false;
+        }
+
+        circuit->pending_hybrid.reset();
+        circuit->established = true;
+        std::cout << "Hybrid circuit " << circuit_id << " confirmed\n";
+        return true;
+    }
+
     if (cell.header.message_type ==
         MessageType::circuit_create) {
 
@@ -514,14 +701,15 @@ bool process_connection(
             return false;
         }
 
-        aegis::crypto::HopKey hop_key{};
+        aegis::relay::CircuitState state{};
+        state.circuit_id = cell.header.circuit_id;
 
         if (!aegis::crypto::derive_hop_key(
                 relay_key_pair.private_key,
                 create_payload.client_public_key,
                 cell.header.circuit_id,
                 config.relay_id,
-                hop_key)) {
+                state.hop_key)) {
 
             std::cerr
                 << "CIRCUIT_CREATE failed: "
@@ -533,13 +721,7 @@ bool process_connection(
         const auto relay_public_key =
             relay_key_pair.public_key;
 
-        aegis::relay::CircuitState state{};
-        state.circuit_id =
-            cell.header.circuit_id;
-        state.ephemeral_key_pair =
-            std::move(relay_key_pair);
-        state.hop_key =
-            std::move(hop_key);
+        relay_key_pair.private_key.clear();
         state.established =
             true;
 
@@ -621,6 +803,19 @@ bool process_connection(
             << circuits.size()
             << '\n';
 
+        return true;
+    }
+
+    if (cell.header.message_type == MessageType::circuit_destroy) {
+        const auto* circuit = circuits.find(cell.header.circuit_id);
+        if (circuit == nullptr || !circuit->established ||
+            !aegis::relay::verify_retirement(cell, config.relay_id, circuit->hop_key)) {
+            std::cerr << "CIRCUIT_DESTROY rejected\n";
+            return false;
+        }
+
+        (void)circuits.erase(cell.header.circuit_id);
+        std::cout << "Circuit " << cell.header.circuit_id << " retired\n";
         return true;
     }
 
@@ -800,6 +995,13 @@ int main(int argc, char* argv[])
     const RelayConfig config =
         parse_config(argc, argv);
 
+    const char* key_path = std::getenv("AEGIS_RELAY_HYBRID_KEY_FILE");
+    RelaySigningKeys signing_keys{};
+    if (key_path != nullptr && !load_relay_signing_keys(key_path, signing_keys)) {
+        std::cerr << "Could not load relay hybrid signing keys\\n";
+        return EXIT_FAILURE;
+    }
+
     aegis::relay::CircuitStateTable circuits{};
 
     std::cout
@@ -824,87 +1026,147 @@ int main(int argc, char* argv[])
             << "Next hop: NONE\n";
     }
 
-    const int listen_fd =
-        ::socket(AF_INET, SOCK_STREAM, 0);
+    auto create_listener = [&](int family) -> int {
+        const int fd = ::socket(family, SOCK_STREAM, 0);
 
-    if (listen_fd < 0) {
-        std::cerr
-            << "socket() failed: "
-            << std::strerror(errno)
-            << '\n';
+        if (fd < 0) {
+            std::cerr << "socket() failed: "
+                      << std::strerror(errno) << '\n';
+            return -1;
+        }
 
-        return EXIT_FAILURE;
+        int reuse_address = 1;
+
+        if (::setsockopt(
+                fd, SOL_SOCKET, SO_REUSEADDR,
+                &reuse_address, sizeof(reuse_address)) < 0) {
+            std::cerr << "SO_REUSEADDR failed\n";
+            ::close(fd);
+            return -1;
+        }
+
+        sockaddr_storage address{};
+        socklen_t address_length = 0;
+
+        if (family == AF_INET6) {
+            int ipv6_only = 1;
+
+            if (::setsockopt(
+                    fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                    &ipv6_only, sizeof(ipv6_only)) < 0) {
+                std::cerr << "IPV6_V6ONLY failed\n";
+                ::close(fd);
+                return -1;
+            }
+
+            sockaddr_in6 addr{};
+            addr.sin6_family = AF_INET6;
+            addr.sin6_addr = in6addr_any;
+            addr.sin6_port = htons(
+                static_cast<std::uint16_t>(config.listen_port));
+
+            std::memcpy(&address, &addr, sizeof(addr));
+            address_length = sizeof(addr);
+        }
+        else {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_ANY);
+            addr.sin_port = htons(
+                static_cast<std::uint16_t>(config.listen_port));
+
+            std::memcpy(&address, &addr, sizeof(addr));
+            address_length = sizeof(addr);
+        }
+
+        if (::bind(
+                fd,
+                reinterpret_cast<sockaddr*>(&address),
+                address_length) < 0) {
+            std::cerr << "bind() failed: "
+                      << std::strerror(errno) << '\n';
+            ::close(fd);
+            return -1;
+        }
+
+        if (::listen(fd, 16) < 0) {
+            std::cerr << "listen() failed: "
+                      << std::strerror(errno) << '\n';
+            ::close(fd);
+            return -1;
+        }
+
+        return fd;
+    };
+
+    std::vector<pollfd> listeners{};
+
+    if (!config.listen_ipv6 || config.listen_dual_stack) {
+        const int fd = create_listener(AF_INET);
+        if (fd < 0) {
+            return EXIT_FAILURE;
+        }
+        listeners.push_back(pollfd{fd, POLLIN, 0});
     }
 
-    int reuse_address{1};
-
-    if (::setsockopt(
-            listen_fd,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            &reuse_address,
-            sizeof(reuse_address)) < 0) {
-
-        std::cerr
-            << "setsockopt() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(listen_fd);
-        return EXIT_FAILURE;
+    if (config.listen_ipv6 || config.listen_dual_stack) {
+        const int fd = create_listener(AF_INET6);
+        if (fd < 0) {
+            for (const auto& listener : listeners) {
+                ::close(listener.fd);
+            }
+            return EXIT_FAILURE;
+        }
+        listeners.push_back(pollfd{fd, POLLIN, 0});
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port =
-        htons(
-            static_cast<std::uint16_t>(
-                config.listen_port
-            )
-        );
-
-    if (::bind(
-            listen_fd,
-            reinterpret_cast<sockaddr*>(&address),
-            sizeof(address)) < 0) {
-
-        std::cerr
-            << "bind() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    if (::listen(listen_fd, 16) < 0) {
-        std::cerr
-            << "listen() failed: "
-            << std::strerror(errno)
-            << '\n';
-
-        ::close(listen_fd);
-        return EXIT_FAILURE;
-    }
-
-    std::cout
-        << "Listening on 0.0.0.0:"
-        << config.listen_port
-        << '\n'
-        << "Waiting for AegisRoute cell..."
-        << std::endl;
+    std::cout << "Listening on "
+              << (config.listen_dual_stack
+                      ? "IPv4 and IPv6"
+                      : config.listen_ipv6 ? "IPv6" : "IPv4")
+              << " port " << config.listen_port
+              << std::endl;
 
     while (true) {
-        sockaddr_in peer_address{};
-        socklen_t peer_length{sizeof(peer_address)};
+        for (auto& listener : listeners) {
+            listener.revents = 0;
+        }
 
-        const int connection_fd =
-            ::accept(
-                listen_fd,
+        const int ready = ::poll(
+            listeners.data(),
+            static_cast<nfds_t>(listeners.size()),
+            -1);
+
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+
+            std::cerr << "poll() failed: "
+                      << std::strerror(errno) << '\n';
+            break;
+        }
+
+        for (const auto& listener : listeners) {
+            if (listener.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                std::cerr << "Listener socket error\n";
+                for (const auto& item : listeners) {
+                    ::close(item.fd);
+                }
+                return EXIT_FAILURE;
+            }
+
+            if (!(listener.revents & POLLIN)) {
+                continue;
+            }
+
+            sockaddr_storage peer_address{};
+            socklen_t peer_length{sizeof(peer_address)};
+
+            const int connection_fd = ::accept(
+                listener.fd,
                 reinterpret_cast<sockaddr*>(&peer_address),
-                &peer_length
-            );
+                &peer_length);
 
         if (connection_fd < 0) {
             if (errno == EINTR) {
@@ -916,8 +1178,7 @@ int main(int argc, char* argv[])
                 << std::strerror(errno)
                 << '\n';
 
-            ::close(listen_fd);
-            return EXIT_FAILURE;
+            continue;
         }
 
         if (!configure_socket_timeouts(connection_fd)) {
@@ -933,7 +1194,8 @@ int main(int argc, char* argv[])
                 connection_fd,
                 peer_address,
                 config,
-                circuits
+                circuits,
+                key_path != nullptr ? &signing_keys : nullptr
             );
 
         ::close(connection_fd);
@@ -947,4 +1209,11 @@ int main(int argc, char* argv[])
             << "Waiting for next AegisRoute cell..."
             << std::endl;
     }
+    }
+
+    for (const auto& listener : listeners) {
+        ::close(listener.fd);
+    }
+
+    return EXIT_FAILURE;
 }

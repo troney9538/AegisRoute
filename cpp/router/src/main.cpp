@@ -1,9 +1,14 @@
+#include "../../relay/src/tcp_endpoint.hpp"
+#include "../../relay/src/tcp_listener.hpp"
+
 #include <aegis/common/version.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
 #include <aegis/protocol/constants.hpp>
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -26,13 +31,13 @@ struct RouterConfig
     std::string bind_address{"0.0.0.0"};
     std::string router_id{"UNSET"};
     std::string next_hop_address{};
-    int next_hop_port{0};
+    aegis::relay::TcpEndpoint next_hop{};
+    bool listen_dual_stack{false};
 
     [[nodiscard]]
     bool has_next_hop() const noexcept
     {
-        return !next_hop_address.empty() &&
-               next_hop_port > 0;
+        return next_hop.length != 0;
     }
 };
 
@@ -44,7 +49,7 @@ void print_usage(const char* program)
         << " <listen-port>"
         << " --router-id <id>"
         << " --next-hop <address:port>"
-        << " [--bind-address <IPv4-address>]\n";
+        << " [--bind-address <IPv4-address> | --listen-dual-stack]\n";
 }
 
 bool parse_port(
@@ -66,43 +71,12 @@ bool parse_port(
     }
 }
 
-bool parse_endpoint(
-    std::string_view text,
-    std::string& address,
-    int& port)
-{
-    const auto separator = text.rfind(':');
-
-    if (separator == std::string_view::npos ||
-        separator == 0 ||
-        separator + 1 >= text.size()) {
-        return false;
-    }
-
-    std::string parsed_address{
-        text.substr(0, separator)
-    };
-
-    int parsed_port{0};
-
-    if (!parse_port(
-            text.substr(separator + 1),
-            parsed_port)) {
-        return false;
-    }
-
-    address = std::move(parsed_address);
-    port = parsed_port;
-
-    return true;
-}
-
 bool parse_arguments(
     int argc,
     char* argv[],
     RouterConfig& config)
 {
-    if (argc != 6 && argc != 8) {
+    if (argc != 6 && argc != 7 && argc != 8) {
         return false;
     }
 
@@ -124,11 +98,16 @@ bool parse_arguments(
         return false;
     }
 
-    if (!parse_endpoint(
-            argv[5],
-            config.next_hop_address,
-            config.next_hop_port)) {
+    if (!aegis::relay::parse_tcp_endpoint(argv[5], config.next_hop)) {
         return false;
+    }
+    config.next_hop_address = argv[5];
+
+    if (argc == 7) {
+        if (std::string_view{argv[6]} != "--listen-dual-stack") {
+            return false;
+        }
+        config.listen_dual_stack = true;
     }
 
     if (argc == 8) {
@@ -215,7 +194,7 @@ bool forward_wire_cell(
     const std::vector<std::uint8_t>& wire)
 {
     const int socket_fd = ::socket(
-        AF_INET,
+        config.next_hop.family,
         SOCK_STREAM,
         0);
 
@@ -228,29 +207,10 @@ bool forward_wire_cell(
         return false;
     }
 
-    sockaddr_in destination{};
-    destination.sin_family = AF_INET;
-    destination.sin_port =
-        htons(static_cast<std::uint16_t>(
-            config.next_hop_port));
-
-    if (::inet_pton(
-            AF_INET,
-            config.next_hop_address.c_str(),
-            &destination.sin_addr) != 1) {
-        std::cerr
-            << "Router "
-            << config.router_id
-            << ": invalid next-hop IPv4 address\n";
-
-        ::close(socket_fd);
-        return false;
-    }
-
     if (::connect(
             socket_fd,
-            reinterpret_cast<sockaddr*>(&destination),
-            sizeof(destination)) < 0) {
+            reinterpret_cast<const sockaddr*>(&config.next_hop.address),
+            config.next_hop.length) < 0) {
         std::cerr
             << "Router "
             << config.router_id
@@ -282,12 +242,18 @@ bool forward_wire_cell(
         << config.router_id
         << ": opaque cell forwarded unchanged to "
         << config.next_hop_address
-        << ':'
-        << config.next_hop_port
         << '\n';
 
-    if (incoming_cell.header.message_type !=
-        aegis::protocol::MessageType::circuit_create) {
+    using aegis::protocol::MessageType;
+    MessageType expected_response{};
+    switch (incoming_cell.header.message_type) {
+    case MessageType::circuit_create:
+        expected_response = MessageType::circuit_created;
+        break;
+    case MessageType::circuit_confirm:
+        expected_response = MessageType::circuit_confirmed;
+        break;
+    default:
 
         ::close(socket_fd);
         return true;
@@ -384,8 +350,9 @@ bool forward_wire_cell(
         return false;
     }
 
-    if (response_cell.header.message_type !=
-            aegis::protocol::MessageType::circuit_created ||
+    if (response_cell.header.message_type != expected_response ||
+        response_cell.header.protocol_version !=
+            incoming_cell.header.protocol_version ||
         response_cell.header.circuit_id !=
             incoming_cell.header.circuit_id ||
         response_cell.header.sequence_number !=
@@ -415,7 +382,7 @@ bool forward_wire_cell(
     std::cout
         << "Router "
         << config.router_id
-        << ": CIRCUIT_CREATED returned upstream "
+        << ": circuit handshake response returned upstream "
         << "unchanged\n";
 
     return true;
@@ -555,8 +522,6 @@ int main(int argc, char* argv[])
         << '\n'
         << "Next hop: "
         << config.next_hop_address
-        << ':'
-        << config.next_hop_port
         << '\n';
 
     const int listen_fd = ::socket(
@@ -631,12 +596,51 @@ int main(int argc, char* argv[])
         << config.listen_port
         << '\n';
 
+    int listen_ipv6_fd = -1;
+    if (config.listen_dual_stack) {
+        listen_ipv6_fd = aegis::relay::create_tcp_listener(
+            AF_INET6, static_cast<std::uint16_t>(config.listen_port));
+        if (listen_ipv6_fd < 0) {
+            ::close(listen_fd);
+            return EXIT_FAILURE;
+        }
+        std::cout << "Router also listening on IPv6 port "
+                  << config.listen_port << '\n';
+    }
+
+    std::array<pollfd, 2> listeners{{
+        {listen_fd, POLLIN, 0},
+        {listen_ipv6_fd, POLLIN, 0},
+    }};
+    std::size_t next_listener = 0;
     while (true) {
-        sockaddr_in peer{};
+        if (::poll(listeners.data(), listeners.size(), -1) < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            std::cerr << "Router poll failed: " << std::strerror(errno) << '\n';
+            break;
+        }
+
+        int ready_fd = -1;
+        for (std::size_t offset = 0; offset < listeners.size(); ++offset) {
+            const auto index = (next_listener + offset) % listeners.size();
+            if ((listeners[index].revents & POLLIN) != 0) {
+                ready_fd = listeners[index].fd;
+                next_listener = (index + 1) % listeners.size();
+                break;
+            }
+        }
+        if (ready_fd < 0) {
+            std::cerr << "Router listener stopped responding\n";
+            break;
+        }
+
+        sockaddr_storage peer{};
         socklen_t peer_length{sizeof(peer)};
 
         const int connection_fd = ::accept(
-            listen_fd,
+            ready_fd,
             reinterpret_cast<sockaddr*>(&peer),
             &peer_length);
 
@@ -653,21 +657,14 @@ int main(int argc, char* argv[])
             continue;
         }
 
-        char peer_address[INET_ADDRSTRLEN]{};
-
-        if (::inet_ntop(
-                AF_INET,
-                &peer.sin_addr,
-                peer_address,
-                sizeof(peer_address)) != nullptr) {
-            std::cout
-                << "Router "
-                << config.router_id
-                << ": connection accepted from "
-                << peer_address
-                << ':'
-                << ntohs(peer.sin_port)
-                << '\n';
+        char peer_address[NI_MAXHOST]{};
+        char peer_port[NI_MAXSERV]{};
+        if (::getnameinfo(reinterpret_cast<const sockaddr*>(&peer), peer_length,
+                          peer_address, sizeof(peer_address), peer_port,
+                          sizeof(peer_port), NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+            std::cout << "Router " << config.router_id
+                      << ": connection accepted from [" << peer_address
+                      << "]:" << peer_port << '\n';
         }
 
         if (!process_connection(
@@ -682,6 +679,9 @@ int main(int argc, char* argv[])
         ::close(connection_fd);
     }
 
+    if (listen_ipv6_fd >= 0) {
+        ::close(listen_ipv6_fd);
+    }
     ::close(listen_fd);
-    return EXIT_SUCCESS;
+    return EXIT_FAILURE;
 }

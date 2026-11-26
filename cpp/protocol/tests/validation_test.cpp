@@ -1,4 +1,9 @@
 #include <aegis/protocol/constants.hpp>
+
+// Protocol versions remain distinct during migration.
+static_assert(aegis::protocol::version == 1);
+static_assert(aegis::protocol::hybrid_protocol_version == 2);
+static_assert(aegis::protocol::version != aegis::protocol::hybrid_protocol_version);
 #include <aegis/protocol/message_type.hpp>
 #include <aegis/protocol/validation.hpp>
 
@@ -57,8 +62,7 @@ int main()
 
     // Unsupported protocol versions must be rejected.
     CellHeader bad_version = valid_header;
-    bad_version.protocol_version =
-        static_cast<std::uint8_t>(version + 1U);
+    bad_version.protocol_version = 0;
 
     const auto bad_version_result =
         validate_header(bad_version);
@@ -68,6 +72,28 @@ int main()
         bad_version_result.error ==
         ValidationError::unsupported_version
     );
+
+    CellHeader hybrid = valid_header;
+    hybrid.protocol_version = hybrid_protocol_version;
+    const auto check_hybrid_length = [&](MessageType type, std::uint32_t length) {
+        hybrid.message_type = type;
+        hybrid.payload_length = length;
+        assert(validate_header(hybrid).valid());
+
+        hybrid.payload_length = length - 1;
+        assert(validate_header(hybrid).error == ValidationError::invalid_payload_length);
+        hybrid.payload_length = length + 1;
+        assert(validate_header(hybrid).error == ValidationError::invalid_payload_length);
+    };
+
+    check_hybrid_length(MessageType::circuit_create, 1216);
+    check_hybrid_length(MessageType::circuit_created, 4525);
+    check_hybrid_length(MessageType::circuit_confirm, 32);
+    check_hybrid_length(MessageType::circuit_confirmed, 32);
+
+    hybrid.protocol_version = version;
+    hybrid.payload_length = 32;
+    assert(validate_header(hybrid).error == ValidationError::invalid_message_type);
 
     // The explicitly invalid message type must be rejected.
     CellHeader invalid_type = valid_header;

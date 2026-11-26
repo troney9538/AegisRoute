@@ -9,6 +9,7 @@ target_link_libraries(
         AegisRoute::Common
         AegisRoute::Protocol
         AegisRoute::Crypto
+        aegis-control
 )
 
 target_compile_features(

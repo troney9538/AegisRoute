@@ -15,10 +15,22 @@ namespace aegis::relay {
 [[nodiscard]]
 inline bool connect_with_timeout(
     const int socket_fd,
-    const sockaddr_in& destination,
+    const sockaddr* destination,
+    const socklen_t destination_length,
     const int timeout_ms)
 {
-    if (socket_fd < 0 || timeout_ms <= 0) {
+    if (socket_fd < 0 ||
+        destination == nullptr ||
+        timeout_ms <= 0) {
+        return false;
+    }
+
+    if ((destination->sa_family == AF_INET &&
+         destination_length != sizeof(sockaddr_in)) ||
+        (destination->sa_family == AF_INET6 &&
+         destination_length != sizeof(sockaddr_in6)) ||
+        (destination->sa_family != AF_INET &&
+         destination->sa_family != AF_INET6)) {
         return false;
     }
 
@@ -41,9 +53,8 @@ inline bool connect_with_timeout(
     const int result =
         ::connect(
             socket_fd,
-            reinterpret_cast<const sockaddr*>(
-                &destination),
-            sizeof(destination));
+            destination,
+            destination_length);
 
     if (result == 0) {
         connected = true;
@@ -124,6 +135,32 @@ inline bool connect_with_timeout(
     }
 
     return connected;
+}
+
+[[nodiscard]]
+inline bool connect_with_timeout(
+    const int socket_fd,
+    const sockaddr_in& destination,
+    const int timeout_ms)
+{
+    return connect_with_timeout(
+        socket_fd,
+        reinterpret_cast<const sockaddr*>(&destination),
+        sizeof(destination),
+        timeout_ms);
+}
+
+[[nodiscard]]
+inline bool connect_with_timeout(
+    const int socket_fd,
+    const sockaddr_in6& destination,
+    const int timeout_ms)
+{
+    return connect_with_timeout(
+        socket_fd,
+        reinterpret_cast<const sockaddr*>(&destination),
+        sizeof(destination),
+        timeout_ms);
 }
 
 } // namespace aegis::relay

@@ -20,10 +20,15 @@ struct TestKeys final : control::TrustedReporterKeysV2 {
 
     bool resolve(
         std::string_view id,
+        std::string_view relay_id,
         std::uint64_t,
         crypto::HybridPublicKeys& out) const override
     {
-        if (!enabled || id != "reporter-A")
+        out = {};
+
+        if (!enabled ||
+            id != "reporter-A" ||
+            relay_id != "relay-A")
             return false;
 
         out = keys;

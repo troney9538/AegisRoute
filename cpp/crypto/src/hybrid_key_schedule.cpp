@@ -10,8 +10,12 @@
 namespace aegis::crypto {
 namespace {
 
-constexpr std::string_view schedule_label{
+constexpr std::string_view schedule_label_v1{
     "AegisRoute/v1/hybrid-key-schedule"
+};
+
+constexpr std::string_view schedule_label_v2{
+    "AegisRoute/v2/hybrid-key-schedule"
 };
 
 constexpr std::string_view forward_label{
@@ -56,13 +60,14 @@ void append_label(
 
 } // namespace
 
-bool derive_hybrid_traffic_keys(
+static bool derive_traffic_keys_for_domain(
     const X25519SharedSecret& x25519_secret,
     const MlKem768SharedSecret& ml_kem_secret,
     const HybridTranscriptHash& transcript_hash,
     std::uint64_t circuit_id,
     std::string_view relay_id,
-    HybridTrafficKeys& traffic_keys
+    HybridTrafficKeys& traffic_keys,
+    std::string_view schedule_label
 )
 {
     if (circuit_id == 0 || relay_id.empty() ||
@@ -174,6 +179,64 @@ bool derive_hybrid_traffic_keys(
 
     traffic_keys = std::move(candidate);
     return true;
+}
+
+bool derive_hybrid_traffic_keys(
+    const X25519SharedSecret& x25519_secret,
+    const MlKem768SharedSecret& ml_kem_secret,
+    const HybridTranscriptHash& transcript_hash,
+    std::uint64_t circuit_id,
+    std::string_view relay_id,
+    HybridTrafficKeys& traffic_keys
+)
+{
+    return derive_traffic_keys_for_domain(
+        x25519_secret,
+        ml_kem_secret,
+        transcript_hash,
+        circuit_id,
+        relay_id,
+        traffic_keys,
+        schedule_label_v1
+    );
+}
+
+bool derive_hybrid_traffic_keys_v2(
+    const X25519SharedSecret& x25519_secret,
+    const MlKem768SharedSecret& ml_kem_secret,
+    const HybridTranscriptHash& transcript_hash,
+    std::uint64_t circuit_id,
+    std::string_view relay_id,
+    HybridTrafficKeys& traffic_keys
+)
+{
+    // Match the Version 2 canonical transcript relay-ID rules.
+    if (relay_id.empty() || relay_id.size() > 32U) {
+        return false;
+    }
+
+    for (const unsigned char character : relay_id) {
+        const bool allowed =
+            (character >= 'a' && character <= 'z') ||
+            (character >= 'A' && character <= 'Z') ||
+            (character >= '0' && character <= '9') ||
+            character == '-' ||
+            character == '_';
+
+        if (!allowed) {
+            return false;
+        }
+    }
+
+    return derive_traffic_keys_for_domain(
+        x25519_secret,
+        ml_kem_secret,
+        transcript_hash,
+        circuit_id,
+        relay_id,
+        traffic_keys,
+        schedule_label_v2
+    );
 }
 
 } // namespace aegis::crypto

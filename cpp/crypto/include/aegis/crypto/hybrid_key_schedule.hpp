@@ -44,4 +44,26 @@ bool derive_hybrid_traffic_keys(
     HybridTrafficKeys& traffic_keys
 );
 
+// Version 2 hybrid traffic-key derivation.
+//
+// Requires both X25519 and ML-KEM-768 shared secrets.
+// The transcript hash must come from the authenticated
+// Version 2 handshake transcript.
+//
+// This function does not authenticate relay identity,
+// confirm key possession, or establish a circuit.
+//
+// Version 2 key derivation is implemented and regression-tested.
+// Runtime use requires authenticated relay identity, a validated
+// Version 2 transcript, and successful key confirmation.
+[[nodiscard]]
+bool derive_hybrid_traffic_keys_v2(
+    const X25519SharedSecret& x25519_secret,
+    const MlKem768SharedSecret& ml_kem_secret,
+    const HybridTranscriptHash& transcript_hash,
+    std::uint64_t circuit_id,
+    std::string_view relay_id,
+    HybridTrafficKeys& traffic_keys
+);
+
 } // namespace aegis::crypto

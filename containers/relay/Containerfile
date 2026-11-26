@@ -7,6 +7,7 @@ RUN dnf -y install \
         gcc-c++ \
         cmake \
         openssl-devel \
+        sqlite-devel \
     && dnf clean all
 
 WORKDIR /src
@@ -26,9 +27,10 @@ RUN dnf -y upgrade \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-RUN useradd \
-        --system \
+RUN groupadd --gid 10001 aegis \
+    && useradd \
         --uid 10001 \
+        --gid 10001 \
         --no-create-home \
         --shell /sbin/nologin \
         aegis

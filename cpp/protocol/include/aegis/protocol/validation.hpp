@@ -12,7 +12,8 @@ enum class ValidationError : std::uint8_t
     invalid_magic,
     unsupported_version,
     invalid_message_type,
-    payload_too_large
+    payload_too_large,
+    invalid_payload_length
 };
 
 struct ValidationResult

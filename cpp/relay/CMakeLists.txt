@@ -82,6 +82,46 @@ target_link_options(
         "LINKER:--wrap=poll"
 )
 
+add_executable(
+    aegis-tcp-connect-ipv6-test
+    src/tcp_connect_ipv6_test.cpp
+)
+
+target_compile_features(
+    aegis-tcp-connect-ipv6-test
+    PRIVATE
+        cxx_std_23
+)
+
+target_compile_options(
+    aegis-tcp-connect-ipv6-test
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
+add_executable(
+    aegis-tcp-endpoint-test
+    src/tcp_endpoint_test.cpp
+)
+
+target_compile_features(
+    aegis-tcp-endpoint-test
+    PRIVATE
+        cxx_std_23
+)
+
+target_compile_options(
+    aegis-tcp-endpoint-test
+    PRIVATE
+        -Wall
+        -Wextra
+        -Wpedantic
+        -Werror
+)
+
 # AegisRoute CTest registration for relay tests.
 if(BUILD_TESTING)
     add_test(
@@ -95,5 +135,13 @@ if(BUILD_TESTING)
     add_test(
         NAME aegis-tcp-connect-timeout-test
         COMMAND aegis-tcp-connect-timeout-test
+    )
+    add_test(
+        NAME aegis-tcp-connect-ipv6-test
+        COMMAND aegis-tcp-connect-ipv6-test
+    )
+    add_test(
+        NAME aegis-tcp-endpoint-test
+        COMMAND aegis-tcp-endpoint-test
     )
 endif()

@@ -12,8 +12,12 @@
 namespace aegis::crypto {
 namespace {
 
-constexpr std::string_view transcript_domain{
+constexpr std::string_view transcript_domain_v1{
     "AegisRoute/v1/hybrid-handshake-transcript"
+};
+
+constexpr std::string_view transcript_domain_v2{
+    "AegisRoute/v2/hybrid-handshake-transcript"
 };
 
 [[nodiscard]]
@@ -69,12 +73,14 @@ void append_array(
 
 } // namespace
 
-bool compute_hybrid_transcript_hash(
+static bool compute_transcript_hash_for_version(
     const HybridHandshakeTranscript& transcript,
-    HybridTranscriptHash& transcript_hash
+    HybridTranscriptHash& transcript_hash,
+    std::uint8_t required_version,
+    std::string_view transcript_domain
 )
 {
-    if (transcript.protocol_version != 1U ||
+    if (transcript.protocol_version != required_version ||
         transcript.circuit_id == 0U ||
         !valid_relay_id(transcript.relay_id)) {
         return false;
@@ -170,6 +176,32 @@ bool compute_hybrid_transcript_hash(
     transcript_hash = candidate;
 
     return true;
+}
+
+bool compute_hybrid_transcript_hash(
+    const HybridHandshakeTranscript& transcript,
+    HybridTranscriptHash& transcript_hash
+)
+{
+    return compute_transcript_hash_for_version(
+        transcript,
+        transcript_hash,
+        1U,
+        transcript_domain_v1
+    );
+}
+
+bool compute_hybrid_transcript_hash_v2(
+    const HybridHandshakeTranscript& transcript,
+    HybridTranscriptHash& transcript_hash
+)
+{
+    return compute_transcript_hash_for_version(
+        transcript,
+        transcript_hash,
+        2U,
+        transcript_domain_v2
+    );
 }
 
 } // namespace aegis::crypto

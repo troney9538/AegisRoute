@@ -24,6 +24,7 @@ public:
 
     [[nodiscard]] virtual bool resolve(
         std::string_view reporter_id,
+        std::string_view relay_id,
         std::uint64_t now_unix_ms,
         crypto::HybridPublicKeys& output) const = 0;
 };
@@ -57,7 +58,10 @@ public:
         crypto::HybridPublicKeys trusted{};
 
         if (!keys_.resolve(
-                expected_reporter_id, now_unix_ms, trusted))
+                expected_reporter_id,
+                fields.report.relay_id,
+                now_unix_ms,
+                trusted))
             return R::rejected;
 
         if (!verify_signed_health_report_v2(

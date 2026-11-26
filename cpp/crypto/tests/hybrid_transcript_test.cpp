@@ -182,6 +182,72 @@ int main()
             "Accept valid 32-byte relay ID"
         )) return 1;
 
+    // Version 2 uses a separate cryptographic transcript domain.
+    auto transcript_v2 = transcript;
+    transcript_v2.protocol_version = 2;
+
+    HybridTranscriptHash reference_v2{};
+
+    if (!check(
+            compute_hybrid_transcript_hash_v2(
+                transcript_v2, reference_v2
+            ),
+            "Hash valid Version 2 transcript"
+        )) return 1;
+
+    // Independently calculated using Python hashlib.sha256
+    // over the canonical 2395-byte Version 2 encoding.
+    constexpr HybridTranscriptHash expected_v2{
+        0x21, 0x82, 0xd2, 0x27, 0x62, 0x45, 0xda, 0x06,
+        0x8f, 0x21, 0x43, 0x14, 0x59, 0x98, 0x97, 0x80,
+        0x94, 0x45, 0x1e, 0x22, 0xc9, 0xb1, 0x91, 0xb2,
+        0xfc, 0x9c, 0x8d, 0xff, 0x1c, 0xb5, 0x20, 0x4e
+    };
+
+    if (!check(
+            reference_v2 == expected_v2,
+            "Match independent Version 2 SHA-256 test vector"
+        )) return 1;
+
+    if (!check(
+            reference_v2 != reference,
+            "Version 2 transcript hash differs from Version 1"
+        )) return 1;
+
+    HybridTranscriptHash repeated_v2{};
+
+    if (!check(
+            compute_hybrid_transcript_hash_v2(
+                transcript_v2, repeated_v2
+            ) &&
+            repeated_v2 == reference_v2,
+            "Version 2 transcript hash is deterministic"
+        )) return 1;
+
+    HybridTranscriptHash rejected_v2{};
+    rejected_v2.fill(0xA5);
+    const auto original_v2 = rejected_v2;
+
+    if (!check(
+            !compute_hybrid_transcript_hash_v2(
+                transcript, rejected_v2
+            ) &&
+            rejected_v2 == original_v2,
+            "Version 2 rejects Version 1 transcript without mutation"
+        )) return 1;
+
+    HybridTranscriptHash rejected_v1{};
+    rejected_v1.fill(0xA5);
+    const auto original_v1 = rejected_v1;
+
+    if (!check(
+            !compute_hybrid_transcript_hash(
+                transcript_v2, rejected_v1
+            ) &&
+            rejected_v1 == original_v1,
+            "Version 1 rejects Version 2 transcript without mutation"
+        )) return 1;
+
     std::cout << "All " << passed
               << " hybrid transcript checks passed.\n";
 
