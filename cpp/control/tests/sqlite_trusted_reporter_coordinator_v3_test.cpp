@@ -1,3 +1,11 @@
+#include <aegis/control/extension_grant_issuer_v1.hpp>
+#include <aegis/control/service_status_socket.hpp>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
+#include <sys/wait.h>
+#include <aegis/control/health_report_coordinator_v3.hpp>
 #include <algorithm>
 #include <aegis/control/health_report_coordinator_v2.hpp>
 #include <aegis/control/sqlite_trusted_reporter_keys_v3.hpp>
@@ -12,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -134,7 +143,9 @@ int main()
 
     using R = control::HealthReportCoordinatorResultV2;
 
-    const auto steady = std::chrono::steady_clock::now();
+    // Leave room for simulated offsets before the issuer samples the live clock.
+    const auto steady =
+        std::chrono::steady_clock::now() - std::chrono::seconds{5};
 
     check(
         coordinator.process(
@@ -171,6 +182,262 @@ int main()
             100000, steady +
                 std::chrono::seconds(2)) == R::applied,
         "Expired rejection did not consume sequence");
+
+
+    {
+        using namespace std::chrono_literals;
+
+        control::RouteEvaluationService routes{};
+        control::RelayInventorySnapshot inventory{
+            1,
+            {
+                {"relay-A", control::RelayDomain::A, "127.0.0.1", "::1",
+                 control::RelayAdministrativeState::enabled, "original"},
+                {"relay-B", control::RelayDomain::B, "127.0.0.1", "::1",
+                 control::RelayAdministrativeState::enabled, "fixture-B"},
+                {"relay-C", control::RelayDomain::C, "127.0.0.1", "::1",
+                 control::RelayAdministrativeState::enabled, "fixture-C"},
+            },
+        };
+        if (routes.apply_inventory(inventory, true) !=
+            control::InventoryApplyResult::applied)
+            return 20;
+
+        const control::RouteCandidate grant_route{{"relay-A", "relay-B", "relay-C"}};
+        const control::ExtensionGrantV1 binding{
+            "lab-issuer", 73104, control::ExtensionGrantDirection::outbound,
+            1, "relay-A", "original", "relay-B", "fixture-B", "::1", 27910, 0
+        };
+        crypto::Ed25519KeyPair issuer_ed{};
+        crypto::MlDsa65KeyPair issuer_ml{};
+        if (!crypto::ed25519_generate_key_pair(issuer_ed) ||
+            !crypto::ml_dsa_65_generate_key_pair(issuer_ml))
+            return 30;
+
+        const crypto::HybridPublicKeys issuer_pin{
+            issuer_ed.public_key, issuer_ml.public_key
+        };
+        std::vector<std::uint8_t> grant_wire{};
+        const auto issue = [&] {
+            return control::issue_lab_extension_grant_v1(
+                routes, grant_route, 0, binding,
+                issuer_ed.private_key, issuer_ml.private_key, grant_wire);
+        };
+        const auto unix_seconds = [] {
+            return static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+        };
+
+        for (std::size_t i = 1; i < inventory.relays.size(); ++i) {
+            const auto& relay = inventory.relays[i];
+            control::RelayHealthObservation observation{};
+            observation.relay_id = relay.relay_id;
+            observation.instance_id = relay.instance_id;
+            observation.status = control::RelayHealthStatus::healthy;
+            observation.observed_at = steady;
+            if (!routes.update_health(std::move(observation)))
+                return 21;
+        }
+
+
+        // Fork a one-probe server so the child sees the fixture at the
+        // exact point in the test at which the request is sent.
+        const auto probe_grant_socket = [&](std::uint8_t hop, bool trailing_byte)
+            -> std::optional<std::vector<std::uint8_t>> {
+            char temporary[] = "/tmp/aegis-grant-test.XXXXXX";
+            if (::mkdtemp(temporary) == nullptr)
+                return std::nullopt;
+            const std::string socket_path = std::string(temporary) + "/policy.sock";
+            const pid_t server = ::fork();
+            if (server == 0) {
+                volatile std::sig_atomic_t running = 1;
+                const auto issue_for_socket = [&](
+                    const control::RouteCandidate& candidate, std::size_t index,
+                    std::vector<std::uint8_t>& wire) {
+                    // If dispatch reaches the issuer on either invalid
+                    // probe, terminate without returning a reply.
+                    if (trailing_byte || hop != 0)
+                        ::_exit(42);
+                    return control::issue_lab_extension_grant_v1(
+                        routes, candidate, index, binding,
+                        issuer_ed.private_key, issuer_ml.private_key, wire);
+                };
+                const bool served = control::serve_status_socket(
+                    socket_path, running, &routes, {}, {}, issue_for_socket);
+                ::_exit(served ? 0 : 1);
+            }
+
+            std::optional<std::vector<std::uint8_t>> response;
+            if (server > 0) {
+                const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+                if (fd >= 0) {
+                    const timeval timeout{2, 0};
+                    sockaddr_un address{};
+                    address.sun_family = AF_UNIX;
+                    std::memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
+                    bool connected = false;
+                    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
+                        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0) {
+                        for (int attempt = 0; attempt < 100; ++attempt) {
+                            if (::connect(fd, reinterpret_cast<const sockaddr*>(&address),
+                                          sizeof(address)) == 0) {
+                                connected = true;
+                                break;
+                            }
+                            if (errno != ENOENT && errno != ECONNREFUSED)
+                                break;
+                            std::this_thread::sleep_for(10ms);
+                        }
+                    }
+
+                    const auto route_wire = control::protocol::encode_request(grant_route.relay_ids);
+                    std::vector<std::uint8_t> request{'A','G','G','1',1,1,hop,0};
+                    request.insert(request.end(), route_wire.begin(), route_wire.end());
+                    if (trailing_byte)
+                        request.push_back(0);
+
+                    if (connected && !route_wire.empty() &&
+                        ::send(fd, request.data(), request.size(), MSG_NOSIGNAL) ==
+                            static_cast<ssize_t>(request.size()) &&
+                        ::shutdown(fd, SHUT_WR) == 0) {
+                        std::vector<std::uint8_t> reply;
+                        std::array<std::uint8_t, 1024> chunk{};
+                        while (reply.size() <= 8200) {
+                            const auto count = ::recv(fd, chunk.data(), chunk.size(), 0);
+                            if (count < 0 && errno == EINTR)
+                                continue;
+                            if (count <= 0) {
+                                if (count == 0)
+                                    response = std::move(reply);
+                                break;
+                            }
+                            reply.insert(reply.end(), chunk.begin(), chunk.begin() + count);
+                        }
+                    }
+                    ::close(fd);
+                }
+                ::kill(server, SIGTERM);
+                int status{};
+                pid_t waited{};
+                do {
+                    waited = ::waitpid(server, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+                if (waited != server || !WIFSIGNALED(status) || WTERMSIG(status) != SIGTERM)
+                    response.reset();
+            }
+            ::unlink(socket_path.c_str());
+            ::rmdir(temporary);
+            return response;
+        };
+
+        const std::vector<std::uint8_t> grant_denied{'A','G','G','R',1,1,0,0};
+        check(probe_grant_socket(0, false) == grant_denied,
+              "Policy socket denies issuance before relay-A signed health");
+
+        check(!issue() && grant_wire.empty(),
+              "Grant issuance denied before relay-A signed health");
+
+
+        // Keep replay writes in this scenario separate from the V2 checks.
+        sqlite3* copy = nullptr;
+        const int opened = sqlite3_open(":memory:", &copy);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)>
+            instance_db(copy, sqlite3_close);
+        if (opened != SQLITE_OK)
+            return 24;
+
+        sqlite3_backup* snapshot = sqlite3_backup_init(
+            instance_db.get(), "main", db, "main");
+        if (snapshot == nullptr)
+            return 25;
+        const int copied = sqlite3_backup_step(snapshot, -1);
+        const int finished = sqlite3_backup_finish(snapshot);
+        if (copied != SQLITE_DONE || finished != SQLITE_OK)
+            return 26;
+
+        persistence::SqliteReplayStateStoreV2 instance_replay(instance_db.get());
+        persistence::SqliteTrustedReporterStoreV3 instance_registry(instance_db.get());
+        control::SqliteTrustedReporterKeysV3 instance_keys(instance_registry);
+        control::HealthReportCoordinatorV3 instance_coordinator{
+            instance_keys, freshness, instance_replay, routes};
+        control::SignedHealthReportFieldsV3 bound{fields, "original"};
+        bound.health.sequence_number = 3;
+        const control::RouteCandidate route{{"relay-A", "relay-B", "relay-C"}};
+
+        auto submit = [&](auto now) {
+            std::vector<std::uint8_t> bytes{};
+            crypto::HybridSignature signed_report{};
+            if (!control::encode_health_report_message_v3(bound, bytes) ||
+                !crypto::hybrid_sign(ed.private_key, ml.private_key, bytes, signed_report))
+                return R::storage_error;
+            return instance_coordinator.process(
+                bound, signed_report, "reporter-A", 100000, now);
+        };
+
+        check(submit(steady + 3s) == R::applied &&
+                  routes.evaluate(route, steady + 3s, 30s).approved(),
+              "Signed health for the active instance permits the route");
+
+        const auto before_issue = unix_seconds();
+        const bool issued = issue();
+        const auto after_issue = unix_seconds();
+        control::SignedExtensionGrantV1 issued_grant{};
+        const bool decoded = issued &&
+            control::decode_signed_extension_grant_v1(grant_wire, issued_grant);
+        check(decoded && control::verify_extension_grant_binding_v1(
+                  issued_grant.grant, issued_grant.signature, issuer_pin,
+                  binding, after_issue),
+              "Fresh signed health enables a verifiable bound grant");
+
+        const auto socket_reply = probe_grant_socket(0, false);
+        const std::array<std::uint8_t, 6> grant_ok{'A','G','G','R',1,0};
+        control::SignedExtensionGrantV1 socket_grant{};
+        const bool valid_socket_reply = socket_reply && socket_reply->size() > 8 &&
+            std::equal(grant_ok.begin(), grant_ok.end(), socket_reply->begin()) &&
+            socket_reply->size() - 8 ==
+                (static_cast<std::size_t>((*socket_reply)[6]) << 8 | (*socket_reply)[7]) &&
+            control::decode_signed_extension_grant_v1(
+                std::span{*socket_reply}.subspan(8), socket_grant) &&
+            control::verify_extension_grant_binding_v1(
+                socket_grant.grant, socket_grant.signature, issuer_pin, binding, unix_seconds());
+        check(valid_socket_reply,
+              "Policy socket returns a verifiable grant after fresh signed health");
+        check(probe_grant_socket(2, false) == grant_denied,
+              "Policy socket denies an invalid hop without calling the issuer");
+        const auto malformed_reply = probe_grant_socket(0, true);
+        check(malformed_reply && malformed_reply->empty(),
+              "Policy socket rejects trailing bytes without calling the issuer");
+
+        const auto expiry = issued_grant.grant.expires_at_unix_seconds;
+        check(decoded && expiry >= before_issue + 15 && expiry <= after_issue + 15 &&
+              !control::verify_extension_grant_binding_v1(
+                  issued_grant.grant, issued_grant.signature, issuer_pin,
+                  binding, expiry),
+              "Issued grant has a 15-second lifetime and rejects at expiry");
+
+
+        inventory.generation = 2;
+        inventory.relays.front().instance_id = "replacement";
+        if (routes.apply_inventory(inventory, true) !=
+            control::InventoryApplyResult::applied)
+            return 22;
+
+        check(!routes.evaluate(route, steady + 4s, 30s).approved(),
+              "Replacement cannot inherit the original instance's health");
+
+        bound.health.sequence_number = 4;
+        check(submit(steady + 4s) == R::rejected &&
+                  !routes.evaluate(route, steady + 4s, 30s).approved(),
+              "Valid signature for retired instance leaves route denied");
+
+        bound.relay_instance_id = "replacement";
+        check(submit(steady + 5s) == R::applied &&
+                  routes.evaluate(route, steady + 5s, 30s).approved(),
+              "Replacement health restores route using the unconsumed sequence");
+        check(submit(steady + 6s) == R::rejected,
+              "Replayed instance-bound report is rejected");
+    }
 
     // Negative test: SQLite permits relay-B, but the
     // credential registry permits only relay-A.

@@ -11,6 +11,11 @@
 
 namespace aegis::trust {
 
+enum class UnixPeerPidPolicyV1 {
+    require_visible,
+    allow_namespace_hidden,
+};
+
 struct UnixPeerIdentityV1 final {
     pid_t pid;
     uid_t uid;
@@ -32,7 +37,10 @@ struct UnixPeerIdentityV1 final {
 // This function does not grant administrative authorization.
 [[nodiscard]]
 inline std::optional<UnixPeerIdentityV1>
-authenticate_unix_peer_v1(int socket_fd) noexcept
+authenticate_unix_peer_v1(
+    int socket_fd,
+    UnixPeerPidPolicyV1 pid_policy = UnixPeerPidPolicyV1::require_visible
+) noexcept
 {
     if (socket_fd < 0)
         return std::nullopt;
@@ -83,7 +91,9 @@ authenticate_unix_peer_v1(int socket_fd) noexcept
     if (credentials_length != sizeof(credentials))
         return std::nullopt;
 
-    if (credentials.pid <= 0)
+    if (credentials.pid < 0 ||
+        (credentials.pid == 0 &&
+         pid_policy != UnixPeerPidPolicyV1::allow_namespace_hidden))
         return std::nullopt;
 
     if (credentials.uid == static_cast<uid_t>(-1))

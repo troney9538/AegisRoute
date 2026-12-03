@@ -68,6 +68,8 @@ public:
     // Version 2 requires the V2 authorization schema.
     // Version 3 additionally requires the exact V3
     // trusted-reporter credential lifecycle schema.
+    // allocation_schema_version selects the independent
+    // native allocation replay database format.
     [[nodiscard]]
     SqliteInitializationResult initialize(
         std::string_view database_path,

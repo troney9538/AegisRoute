@@ -247,3 +247,42 @@ add_test(
     COMMAND aegis-sqlite-v3-trusted-reporter-failure-test
 )
 # AEGIS_STEP13C50_END
+
+
+# Independent native allocation replay database.
+add_executable(
+    aegis-allocation-db-provision
+    src/provision_allocation_database.cpp
+)
+
+target_link_libraries(
+    aegis-allocation-db-provision
+    PRIVATE AegisRoute::Persistence
+)
+
+target_compile_options(
+    aegis-allocation-db-provision
+    PRIVATE -Wall -Wextra -Wpedantic -Werror
+)
+
+if(BUILD_TESTING)
+    add_executable(
+        aegis-managed-allocation-storage-test
+        tests/managed_allocation_storage_test.cpp
+    )
+
+    target_link_libraries(
+        aegis-managed-allocation-storage-test
+        PRIVATE AegisRoute::Persistence
+    )
+
+    target_compile_options(
+        aegis-managed-allocation-storage-test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror
+    )
+
+    add_test(
+        NAME aegis-managed-allocation-storage-test
+        COMMAND aegis-managed-allocation-storage-test
+    )
+endif()

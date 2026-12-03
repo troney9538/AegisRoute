@@ -1,4 +1,5 @@
 #include <aegis/persistence/replay_schema_v2.hpp>
+#include <aegis/persistence/allocation_replay_schema.hpp>
 #include <aegis/persistence/replay_schema_v3.hpp>
 #include <aegis/persistence/managed_sqlite_connection.hpp>
 #include <aegis/persistence/sqlite_file_validation.hpp>
@@ -10,6 +11,7 @@
 #include <sqlite3.h>
 
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include <filesystem>
 #include <string>
@@ -512,6 +514,98 @@ bool verify_schema_v3(sqlite3* db)
 }
 
 
+
+bool verify_allocation_schema(sqlite3* db)
+{
+    if (!verify_integer_pragma(
+            db, "PRAGMA user_version;",
+            allocation_schema_version) ||
+        !verify_integer_pragma(
+            db, "PRAGMA application_id;",
+            allocation_application_id)) {
+        return false;
+    }
+
+    sqlite3* reference = nullptr;
+
+    if (sqlite3_open(":memory:", &reference) != SQLITE_OK) {
+        if (reference != nullptr)
+            sqlite3_close(reference);
+        return false;
+    }
+
+    if (!execute_sql(reference, allocation_replay_schema)) {
+        sqlite3_close(reference);
+        return false;
+    }
+
+    constexpr char query[] =
+        "SELECT type,name,tbl_name,sql "
+        "FROM sqlite_schema ORDER BY type,name;";
+
+    sqlite3_stmt* actual = nullptr;
+    sqlite3_stmt* expected = nullptr;
+
+    bool valid =
+        sqlite3_prepare_v2(
+            db, query, -1, &actual, nullptr) == SQLITE_OK &&
+        sqlite3_prepare_v2(
+            reference, query, -1,
+            &expected, nullptr) == SQLITE_OK;
+
+    int objects = 0;
+
+    while (valid) {
+        const int a = sqlite3_step(actual);
+        const int e = sqlite3_step(expected);
+
+        if (a == SQLITE_DONE && e == SQLITE_DONE)
+            break;
+
+        if (a != SQLITE_ROW || e != SQLITE_ROW) {
+            valid = false;
+            break;
+        }
+
+        ++objects;
+
+        for (int column = 0; column < 4; ++column) {
+            const auto* av =
+                sqlite3_column_text(actual, column);
+            const auto* ev =
+                sqlite3_column_text(expected, column);
+
+            if (av == nullptr || ev == nullptr ||
+                std::string_view(
+                    reinterpret_cast<const char*>(av)) !=
+                std::string_view(
+                    reinterpret_cast<const char*>(ev))) {
+                valid = false;
+                break;
+            }
+        }
+    }
+
+    const int af = sqlite3_finalize(actual);
+    const int ef = sqlite3_finalize(expected);
+    const int closed = sqlite3_close(reference);
+
+    if (!valid || objects != 1 ||
+        af != SQLITE_OK || ef != SQLITE_OK ||
+        closed != SQLITE_OK) {
+        return false;
+    }
+
+    return verify_integer_pragma(
+        db,
+        "SELECT EXISTS("
+        "SELECT 1 FROM consumed_native_allocations "
+        "WHERE typeof(circuit_id) != 'blob' "
+        "OR length(circuit_id) != 8 "
+        "OR circuit_id = zeroblob(8));",
+        0);
+}
+
 } // namespace
 
 SqliteInitializationResult ManagedSqliteConnection::initialize(
@@ -533,7 +627,8 @@ SqliteInitializationResult ManagedSqliteConnection::initialize(
 {
     if (expected_schema_version != 1 &&
         expected_schema_version != 2 &&
-        expected_schema_version != 3) {
+        expected_schema_version != 3 &&
+        expected_schema_version != allocation_schema_version) {
         return SqliteInitializationResult::schema_invalid;
     }
 
@@ -560,6 +655,18 @@ SqliteInitializationResult ManagedSqliteConnection::initialize(
 
     if (file_result != SqliteFileValidationResult::valid) {
         return SqliteInitializationResult::invalid_path;
+    }
+
+    if (expected_schema_version == allocation_schema_version) {
+        struct stat info {};
+        const std::string filename(database_path);
+
+        if (::lstat(filename.c_str(), &info) != 0 ||
+            !S_ISREG(info.st_mode) ||
+            info.st_nlink != 1 ||
+            (info.st_mode & 0777) != 0600) {
+            return SqliteInitializationResult::invalid_path;
+        }
     }
 
     if (!open(database_path, policy, storage_policy)) {
@@ -608,7 +715,9 @@ SqliteInitializationResult ManagedSqliteConnection::initialize(
             ? verify_schema(database_)
             : expected_schema_version == 2
                 ? verify_schema_v2(database_)
-                : verify_schema_v3(database_);
+                : expected_schema_version == 3
+                    ? verify_schema_v3(database_)
+                    : verify_allocation_schema(database_);
 
     if (!schema_valid) {
         return fail(

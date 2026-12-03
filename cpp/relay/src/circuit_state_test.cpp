@@ -32,6 +32,35 @@ bool expect(
 
 int main()
 {
+
+    {
+        using namespace aegis::relay;
+        CircuitState circuit{};
+
+        if (circuit.consume_extension_sequence(7)) {
+            std::cerr << "Unestablished circuit accepted an extension sequence\n";
+            return 1;
+        }
+
+        circuit.established = true;
+        if (circuit.consume_extension_sequence(7)) {
+            std::cerr << "Circuit without a confirmed hybrid handshake accepted extension\n";
+            return 1;
+        }
+
+        circuit.handshake_state = HandshakeState::established;
+        if (circuit.consume_extension_sequence(0) ||
+            !circuit.consume_extension_sequence(7) ||
+            !circuit.begin_extension() ||
+            !circuit.abort_extension() ||
+            circuit.consume_extension_sequence(7) ||
+            circuit.consume_extension_sequence(6) ||
+            !circuit.consume_extension_sequence(8)) {
+            std::cerr << "Extension sequence guard failed\n";
+            return 1;
+        }
+    }
+
     using aegis::relay::CircuitState;
     using aegis::relay::CircuitStateTable;
 

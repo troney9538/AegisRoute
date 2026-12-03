@@ -32,6 +32,53 @@ bool expect(
 
 int main()
 {
+
+    {
+        using namespace aegis::crypto;
+        constexpr auto request = ExtensionDirection::request;
+        constexpr auto reply = ExtensionDirection::reply;
+        ChaCha20Poly1305Key key{};
+        const std::vector<std::uint8_t> payload{1, 2, 3};
+        SerializedOnionLayer wire{};
+        std::vector<std::uint8_t> decoded{};
+
+        if (make_extension_nonce(9, request) == make_cell_nonce(9) ||
+            make_extension_nonce(9, request) == make_extension_nonce(9, reply) ||
+            !seal_extension_layer(key, 2, 41, 9, "A1", request, payload, wire) ||
+            !open_extension_layer(key, 2, 41, 9, "A1", request, wire, decoded) ||
+            decoded != payload ||
+            open_extension_layer(key, 2, 41, 9, "A1", reply, wire, decoded) ||
+            open_extension_layer(key, 2, 41, 10, "A1", request, wire, decoded)) {
+            std::cerr << "Extension layer round trip or nonce domain check failed\n";
+            return 1;
+        }
+
+        wire.back() ^= 1;
+        if (open_extension_layer(key, 2, 41, 9, "A1", request, wire, decoded) ||
+            decoded != payload) {
+            std::cerr << "Extension layer accepted modified ciphertext or changed output\n";
+            return 1;
+        }
+    }
+
+
+    {
+        using namespace aegis::crypto;
+        constexpr auto request = ExtensionDirection::request;
+        constexpr auto reply = ExtensionDirection::reply;
+        const auto context = make_extension_aad(2, 41, 9, "A1", request);
+
+        if (context == make_cell_aad(2, 41, 9, "A1") ||
+            context == make_extension_aad(2, 41, 9, "A1", reply) ||
+            context == make_extension_aad(1, 41, 9, "A1", request) ||
+            context == make_extension_aad(2, 42, 9, "A1", request) ||
+            context == make_extension_aad(2, 41, 10, "A1", request) ||
+            context == make_extension_aad(2, 41, 9, "B1", request)) {
+            std::cerr << "Extension authentication context was not distinct\n";
+            return 1;
+        }
+    }
+
     using namespace aegis::crypto;
 
     bool all_passed{true};

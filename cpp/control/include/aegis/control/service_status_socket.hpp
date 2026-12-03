@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <functional>
 #include <string>
 #include <vector>
 #include <utility>
@@ -28,7 +29,12 @@ namespace aegis::control {
 inline bool serve_status_socket(
     const std::string& path,
     volatile std::sig_atomic_t& running,
-    const RouteEvaluationService* route_service = nullptr)
+    const RouteEvaluationService* route_service = nullptr,
+    const std::function<std::uint8_t(int)>& receive_inventory = {},
+    const std::function<std::uint8_t(int)>& receive_health = {},
+    const std::function<bool(
+        const RouteCandidate&, std::size_t, std::vector<std::uint8_t>&)>&
+        issue_lab_grant = {})
 {
     if (path.empty() || path.front() != '/' ||
         path.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -223,6 +229,65 @@ inline bool serve_status_socket(
             std::array<std::uint8_t, 8> input{};
 
             if (read_exact(input.data(), input.size())) {
+                constexpr std::array<std::uint8_t, 8> inventory_request{
+                    'A', 'G', 'I', '1', 1, 1, 0, 0
+                };
+                constexpr std::array<std::uint8_t, 8> health_request{
+                    'A', 'G', 'H', '3', 3, 1, 0, 0
+                };
+                if (receive_health && input == health_request) {
+                    const auto result = receive_health(client);
+                    (void)send_exact(&result, 1);
+                    ::close(client);
+                    continue;
+                }
+                if (receive_inventory && input == inventory_request) {
+                    const auto result = receive_inventory(client);
+                    (void)send_exact(&result, 1);
+                    ::close(client);
+                    continue;
+                }
+
+                // AGG1 carries a hop index followed by one complete AGP2
+                // route request. The issuer supplies the configured binding.
+                if (issue_lab_grant &&
+                    input[0] == 'A' && input[1] == 'G' &&
+                    input[2] == 'G' && input[3] == '1' &&
+                    input[4] == 1 && input[5] == 1 && input[7] == 0) {
+                    std::array<std::uint8_t, 8> route_header{};
+                    if (read_exact(route_header.data(), route_header.size()) &&
+                        (route_header[6] == 3 || route_header[6] == 4)) {
+                        const std::size_t count = route_header[6];
+                        const std::size_t hop = input[6];
+                        std::vector<std::uint8_t> wire(
+                            route_header.begin(), route_header.end());
+                        wire.resize(route_header.size() + count * 32);
+
+                        protocol::DecodedRoute decoded{};
+                        if (read_exact(wire.data() + route_header.size(), count * 32) &&
+                            require_eof() && protocol::decode_request(wire, decoded)) {
+                            constexpr std::size_t max_grant_size = 8192;
+                            std::vector<std::uint8_t> grant{};
+                            RouteCandidate candidate{};
+                            candidate.relay_ids = decoded.relay_ids;
+                            const bool issued = hop < count - 1 &&
+                                issue_lab_grant(candidate, hop, grant) &&
+                                !grant.empty() && grant.size() <= max_grant_size;
+                            const auto size = issued ? grant.size() : 0;
+                            const std::array<std::uint8_t, 8> reply{
+                                'A', 'G', 'G', 'R', 1,
+                                static_cast<std::uint8_t>(issued ? 0 : 1),
+                                static_cast<std::uint8_t>(size >> 8),
+                                static_cast<std::uint8_t>(size & 0xff)
+                            };
+                            if (send_exact(reply.data(), reply.size()) && issued)
+                                (void)send_exact(grant.data(), grant.size());
+                        }
+                    }
+                    ::close(client);
+                    continue;
+                }
+
                 const bool status_request =
                     input == request;
 

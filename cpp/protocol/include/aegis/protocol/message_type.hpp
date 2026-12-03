@@ -21,7 +21,8 @@ enum class MessageType : std::uint8_t
     circuit_extend = 7,
     circuit_extended = 8,
     circuit_confirm = 9,
-    circuit_confirmed = 10
+    circuit_confirmed = 10,
+    circuit_retire = 11
 };
 
 } // namespace aegis::protocol

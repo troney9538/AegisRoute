@@ -1,4 +1,11 @@
 #include <aegis/protocol/constants.hpp>
+#include <aegis/protocol/cell_serialization.hpp>
+#include <aegis/protocol/circuit_extension.hpp>
+#include <aegis/protocol/serialization.hpp>
+
+#include <algorithm>
+#include <array>
+#include <stdexcept>
 
 // Protocol versions remain distinct during migration.
 static_assert(aegis::protocol::version == 1);
@@ -13,6 +20,45 @@ static_assert(aegis::protocol::version != aegis::protocol::hybrid_protocol_versi
 
 int main()
 {
+
+    {
+        using namespace aegis::protocol;
+
+        struct BoundaryCase {
+            std::uint32_t length;
+            bool valid;
+        };
+        constexpr BoundaryCase boundaries[] = {
+            {91, false},
+            {92, true},
+            {4585, true}, // Signed reply with cell framing and one onion layer.
+            {8192, true},
+            {8193, true},
+            {65535, true},
+            {65536, true},
+            {65537, false},
+        };
+        constexpr MessageType extension_types[] = {
+            MessageType::circuit_extend,
+            MessageType::circuit_extended,
+        };
+
+        for (const auto type : extension_types) {
+            for (const auto& boundary : boundaries) {
+                CellHeader header{};
+                header.magic_value = magic;
+                header.protocol_version = hybrid_protocol_version;
+                header.message_type = type;
+                header.payload_length = boundary.length;
+                if (validate_header(header).valid() != boundary.valid) {
+                    std::cerr << "Failed hybrid extension boundary at "
+                              << boundary.length << " bytes\n";
+                    return 1;
+                }
+            }
+        }
+    }
+
     using namespace aegis::protocol;
 
     // A normal relay-data header should be accepted.
@@ -144,6 +190,213 @@ int main()
         oversized_result.error ==
         ValidationError::payload_too_large
     );
+
+
+    // Native wire framing tests remain active even when
+    // the build defines NDEBUG.
+    {
+        unsigned passed = 0;
+
+        const auto require = [&](bool condition,
+                                 const char* description) {
+            if (!condition) {
+                throw std::runtime_error(description);
+            }
+
+            ++passed;
+            std::cout << "PASS: " << description << '\n';
+        };
+
+        Cell native{};
+        native.header.protocol_version =
+            hybrid_protocol_version;
+        native.header.message_type =
+            MessageType::circuit_create;
+        native.header.circuit_id = 100;
+        native.header.sequence_number = 1;
+
+        constexpr std::array<std::uint8_t, 5> admission{
+            'A', 'G', 'N', 'A', 1
+        };
+
+        constexpr std::array<std::uint8_t, 5> terminal{
+            'A', 'G', 'T', 'A', 1
+        };
+
+        native.payload.resize(16384, 0x42);
+
+        std::copy(
+            admission.begin(), admission.end(),
+            native.payload.begin());
+
+        auto wire = serialize_cell(native);
+
+        require(wire.success(),
+            "Native intermediate CREATE serializes");
+
+        Cell decoded{};
+
+        require(
+            deserialize_cell(wire.bytes, decoded).success() &&
+            decoded.payload == native.payload,
+            "Native intermediate CREATE round trip");
+
+        std::copy(
+            terminal.begin(), terminal.end(),
+            native.payload.begin());
+
+        wire = serialize_cell(native);
+
+        require(wire.success(),
+            "Native terminal CREATE serializes");
+
+        require(
+            deserialize_cell(wire.bytes, decoded).success() &&
+            decoded.payload == native.payload,
+            "Native terminal CREATE round trip");
+
+        auto corrupted = wire.bytes;
+        corrupted[header_size] ^= 0xFF;
+
+        require(
+            !deserialize_cell(corrupted, decoded).success(),
+            "Unknown native CREATE marker rejected on receive");
+
+        native.payload[0] ^= 0xFF;
+
+        require(
+            !serialize_cell(native).success(),
+            "Unknown native CREATE marker rejected on send");
+
+        native.payload.assign(1216, 0x42);
+
+        require(
+            serialize_cell(native).success(),
+            "Legacy hybrid CREATE preserved");
+
+        native.payload.resize(1217);
+
+        require(
+            !serialize_cell(native).success(),
+            "Malformed short CREATE rejected");
+
+        native.payload.resize(max_payload_size, 0x42);
+
+        std::copy(
+            admission.begin(), admission.end(),
+            native.payload.begin());
+
+        require(
+            serialize_cell(native).success(),
+            "Native CREATE framing maximum accepted");
+
+        native.payload.resize(max_payload_size + 1U);
+
+        require(
+            !serialize_cell(native).success(),
+            "Oversized native CREATE rejected");
+
+        native.payload.resize(16384);
+
+        HybridExtensionEnvelope envelope{
+            "relay-B", native
+        };
+
+        SerializedCircuitExtension extension{};
+
+        require(
+            serialize_hybrid_extension(
+                envelope,
+                HybridExtensionKind::request,
+                extension),
+            "Large native CREATE extension serializes");
+
+        HybridExtensionEnvelope recovered{};
+
+        require(
+            deserialize_hybrid_extension(
+                extension,
+                HybridExtensionKind::request,
+                recovered) &&
+            recovered.handshake.payload == native.payload,
+            "Large native CREATE extension round trip");
+
+        auto trailing = extension;
+        trailing.push_back(0x00);
+
+        require(
+            !deserialize_hybrid_extension(
+                trailing,
+                HybridExtensionKind::request,
+                recovered),
+            "Trailing extension bytes rejected");
+
+        auto truncated = extension;
+        truncated.pop_back();
+
+        require(
+            !deserialize_hybrid_extension(
+                truncated,
+                HybridExtensionKind::request,
+                recovered),
+            "Truncated extension rejected");
+
+        GrantedExtensionRequest granted{};
+        granted.extension = envelope;
+        granted.signed_grant.assign(4096, 0x31);
+
+        require(
+            serialize_granted_extension_request(
+                granted, extension),
+            "Large granted native extension serializes");
+
+        GrantedExtensionRequest recovered_grant{};
+
+        require(
+            deserialize_granted_extension_request(
+                extension, recovered_grant) &&
+            recovered_grant.signed_grant ==
+                granted.signed_grant &&
+            recovered_grant.extension.handshake.payload ==
+                native.payload,
+            "Large granted native extension round trip");
+
+        extension.push_back(0x00);
+
+        require(
+            !deserialize_granted_extension_request(
+                extension, recovered_grant),
+            "Trailing granted extension bytes rejected");
+
+        Cell wrapped{};
+        wrapped.header = native.header;
+        wrapped.header.message_type =
+            MessageType::circuit_extend;
+        wrapped.payload.resize(32768, 0x41);
+
+        require(
+            serialize_cell(wrapped).success(),
+            "Large encrypted extension framing accepted");
+
+        wrapped.payload.resize(max_payload_size + 1U);
+
+        require(
+            !serialize_cell(wrapped).success(),
+            "Oversized encrypted extension rejected");
+
+        wrapped.payload.resize(91);
+
+        require(
+            !serialize_cell(wrapped).success(),
+            "Undersized encrypted extension rejected");
+
+        std::cout
+            << "Native wire framing assertions: "
+            << passed << "/20\n";
+
+        require(passed == 20,
+            "All native framing assertions executed");
+    }
 
     std::cout << "Validation test passed\n";
 

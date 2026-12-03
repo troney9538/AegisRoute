@@ -1,0 +1,11 @@
+[Unit]
+Description=Schedule authenticated AegisRoute relay health reporting
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+Unit=aegis-health-reporter.service
+
+[Install]
+WantedBy=timers.target

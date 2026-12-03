@@ -5,10 +5,17 @@
 
 #include <aegis/common/types.hpp>
 #include <aegis/crypto/hop_key.hpp>
+#include <aegis/crypto/hybrid_signature.hpp>
+#include <aegis/control/native_terminal_authorization.hpp>
+#include <aegis/control/native_boundary_session.hpp>
+#include <memory>
 
 #include <cstddef>
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -31,10 +38,53 @@ enum class HandshakeState
     failed
 };
 
+enum class CircuitDirection : std::uint8_t
+{
+    forward = 1,
+    returning = 2
+};
+
+// This structure records a binding after external
+// cryptographic authorization. It does not itself
+// authenticate an extension grant.
+struct AuthorizedDownstreamBinding
+{
+    std::string relay_id{};
+    std::string instance_id{};
+    std::string address{};
+    std::uint16_t port{0};
+    aegis::common::CircuitId circuit_id{0};
+    std::uint64_t inventory_generation{0};
+    CircuitDirection direction{CircuitDirection::forward};
+
+    // Local circuit ID authenticated by the signed grant.
+    // Zero is reserved for the existing compatibility binding.
+    aegis::common::CircuitId incoming_circuit_id{0};
+
+    [[nodiscard]]
+    bool structurally_valid() const noexcept
+    {
+        return !relay_id.empty() &&
+            !instance_id.empty() &&
+            !address.empty() &&
+            port != 0 &&
+            circuit_id != 0 &&
+            inventory_generation != 0 &&
+            (direction == CircuitDirection::forward ||
+             direction == CircuitDirection::returning);
+    }
+
+    bool operator==(
+        const AuthorizedDownstreamBinding&) const = default;
+};
+
 struct DownstreamCircuit
 {
     std::string relay_id{};
     aegis::common::CircuitId circuit_id{0};
+
+    std::optional<AuthorizedDownstreamBinding>
+        authorized_binding{};
 };
 
 struct PendingHybridConfirmation
@@ -63,10 +113,146 @@ struct CircuitState
 {
     aegis::common::CircuitId circuit_id{0};
 
+    // Retained only after authenticated native admission.
+    std::string native_initiator_id{};
+
+    // Authenticated opaque reference for this hop only.
+    std::array<std::uint8_t, 32> native_session_reference{};
+
+    std::optional<aegis::crypto::HybridPublicKeys>
+        native_initiator_keys{};
+
+    [[nodiscard]]
+    bool matches_native_initiator(
+        std::string_view identity,
+        const aegis::crypto::HybridPublicKeys& keys
+    ) const noexcept
+    {
+        return !native_initiator_id.empty() &&
+            native_initiator_id == identity &&
+            native_initiator_keys.has_value() &&
+            native_initiator_keys->ed25519 ==
+                keys.ed25519 &&
+            native_initiator_keys->ml_dsa_65 ==
+                keys.ml_dsa_65;
+    }
+
+    std::optional<
+        aegis::control::SignedNativeTerminalAuthorization>
+        native_terminal_authorization{};
+
+    [[nodiscard]]
+    bool is_native_terminal() const noexcept
+    {
+        return native_terminal_authorization.has_value();
+    }
+
+
+private:
+    std::unique_ptr<aegis::control::NativeBoundarySession>
+        native_boundary_session_{};
+
+    bool native_boundary_session_consumed_{false};
+
+public:
+    // The supplied session must originate from the authenticated
+    // boundary driver for this exact terminal authorization.
+    // This ownership method is not an authentication primitive.
+
+    [[nodiscard]]
+    bool attach_native_boundary_session(
+        const aegis::control::SignedNativeTerminalAuthorization&
+            authorization,
+        std::unique_ptr<aegis::control::NativeBoundarySession>
+            session)
+    {
+        if (!established ||
+            handshake_state != HandshakeState::established ||
+            !native_terminal_authorization ||
+            native_boundary_session_consumed_ ||
+            native_boundary_session_ ||
+            downstream ||
+            extension_state != ExtensionState::idle ||
+            !session ||
+            !session->active()) {
+            return false;
+        }
+
+        const auto& retained =
+            *native_terminal_authorization;
+
+        if (retained.binding.circuit_id != circuit_id ||
+            authorization.binding != retained.binding ||
+            authorization.signature.ed25519 !=
+                retained.signature.ed25519 ||
+            authorization.signature.ml_dsa_65 !=
+                retained.signature.ml_dsa_65) {
+            return false;
+        }
+
+        native_boundary_session_ = std::move(session);
+        native_boundary_session_consumed_ = true;
+
+        return true;
+    }
+
+    [[nodiscard]]
+    aegis::control::NativeBoundarySession*
+    active_native_boundary_session()
+    {
+        if (!established ||
+            handshake_state != HandshakeState::established ||
+            !is_native_terminal() ||
+            !native_boundary_session_) {
+            return nullptr;
+        }
+
+        if (!native_boundary_session_->active()) {
+            native_boundary_session_.reset();
+            return nullptr;
+        }
+
+        return native_boundary_session_.get();
+    }
+
+    void retire_native_boundary_session() noexcept
+    {
+        if (native_boundary_session_) {
+            native_boundary_session_->close();
+            native_boundary_session_.reset();
+        }
+
+        // Reconnection requires a fresh authorized circuit.
+        native_boundary_session_consumed_ = true;
+    }
+
     std::optional<DownstreamCircuit> downstream{};
 
     ExtensionState extension_state{ExtensionState::idle};
+    aegis::common::SequenceNumber last_extension_sequence{0};
+    std::optional<aegis::common::SequenceNumber> pending_extension_handshake_sequence{};
 
+
+    std::optional<AuthorizedDownstreamBinding>
+        pending_authorized_binding{};
+
+    std::optional<aegis::common::SequenceNumber>
+        last_authenticated_data_sequence{};
+
+    // Invoke only after successful AEAD authentication.
+    [[nodiscard]]
+    bool consume_authenticated_data_sequence(
+        aegis::common::SequenceNumber sequence) noexcept
+    {
+        if (!established ||
+            (last_authenticated_data_sequence &&
+             sequence <= *last_authenticated_data_sequence)) {
+            return false;
+        }
+
+        last_authenticated_data_sequence = sequence;
+        return true;
+    }
 
     aegis::crypto::HopKey hop_key{};
 
@@ -127,10 +313,25 @@ struct CircuitState
         return true;
     }
 
+    // Call only after the extension request has authenticated successfully.
+    [[nodiscard]]
+    bool consume_extension_sequence(
+        aegis::common::SequenceNumber sequence) noexcept
+    {
+        if (!established || handshake_state != HandshakeState::established ||
+            sequence <= last_extension_sequence) {
+            return false;
+        }
+
+        last_extension_sequence = sequence;
+        return true;
+    }
+
     [[nodiscard]]
     bool begin_extension() noexcept
     {
         if (!established ||
+            is_native_terminal() ||
             extension_state != ExtensionState::idle ||
             downstream.has_value()) {
             return false;
@@ -144,6 +345,7 @@ struct CircuitState
     bool commit_extension(DownstreamCircuit next)
     {
         if (!established ||
+            is_native_terminal() ||
             extension_state != ExtensionState::pending ||
             downstream.has_value() ||
             next.relay_id.empty() ||
@@ -154,6 +356,59 @@ struct CircuitState
         downstream = std::move(next);
         extension_state = ExtensionState::established;
         return true;
+    }
+
+    // Native forwarding must never fall back to a
+    // process-wide endpoint when this binding is absent.
+    [[nodiscard]]
+    const AuthorizedDownstreamBinding*
+    native_forwarding_target() const noexcept
+    {
+        if (!established ||
+            is_native_terminal() ||
+            handshake_state != HandshakeState::established ||
+            extension_state != ExtensionState::established ||
+            !downstream ||
+            !downstream->authorized_binding) {
+            return nullptr;
+        }
+
+        const auto& binding =
+            *downstream->authorized_binding;
+
+        if (!binding.structurally_valid() ||
+            binding.relay_id != downstream->relay_id ||
+            binding.circuit_id != downstream->circuit_id ||
+            (binding.incoming_circuit_id == 0
+                ? binding.circuit_id != circuit_id
+                : binding.incoming_circuit_id != circuit_id)) {
+            return nullptr;
+        }
+
+        return &binding;
+    }
+
+    // The caller must first verify the signed grant,
+    // endpoint, direction, instance and key confirmation.
+    [[nodiscard]]
+    bool commit_authorized_extension(
+        AuthorizedDownstreamBinding binding)
+    {
+        if (!established ||
+            handshake_state != HandshakeState::established ||
+            !binding.structurally_valid() ||
+            (binding.incoming_circuit_id == 0
+                ? binding.circuit_id != circuit_id
+                : binding.incoming_circuit_id != circuit_id)) {
+            return false;
+        }
+
+        DownstreamCircuit next{};
+        next.relay_id = binding.relay_id;
+        next.circuit_id = binding.circuit_id;
+        next.authorized_binding = std::move(binding);
+
+        return commit_extension(std::move(next));
     }
 
     [[nodiscard]]

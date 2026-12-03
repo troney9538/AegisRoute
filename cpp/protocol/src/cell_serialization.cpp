@@ -1,6 +1,10 @@
 #include <aegis/protocol/cell_serialization.hpp>
 
 #include <aegis/protocol/constants.hpp>
+#include <aegis/protocol/circuit_create_v2.hpp>
+
+#include <algorithm>
+#include <array>
 #include <aegis/protocol/serialization.hpp>
 #include <aegis/protocol/validation.hpp>
 
@@ -8,6 +12,56 @@
 #include <utility>
 
 namespace aegis::protocol {
+
+namespace {
+
+// This is a framing discriminator, not authentication.
+// Full canonical decoding and signature verification
+// remain the responsibility of the native admission path.
+[[nodiscard]] bool valid_create_framing(
+    const CellHeader& header,
+    std::span<const std::uint8_t> payload)
+{
+    if (header.protocol_version != hybrid_protocol_version ||
+        header.message_type != MessageType::circuit_create) {
+        return true;
+    }
+
+    if (payload.size() == circuit_create_v2_payload_size) {
+        return true;
+    }
+
+    constexpr std::array<std::uint8_t, 5> intermediate{
+        'A', 'G', 'N', 'A', 1
+    };
+
+    constexpr std::array<std::uint8_t, 5> terminal{
+        'A', 'G', 'T', 'A', 1
+    };
+
+    // Native session admission wraps either inner admission format.
+    // Framing recognition grants no authentication or circuit admission.
+    constexpr std::array<std::uint8_t, 5> session{
+        'A', 'G', 'S', 'A', 1
+    };
+
+    if (payload.size() < min_native_create_payload_size ||
+        payload.size() > max_payload_size) {
+        return false;
+    }
+
+    return std::equal(
+               intermediate.begin(), intermediate.end(),
+               payload.begin()) ||
+           std::equal(
+               terminal.begin(), terminal.end(),
+               payload.begin()) ||
+           std::equal(
+               session.begin(), session.end(),
+               payload.begin());
+}
+
+} // namespace
 
 CellSerializeResult serialize_cell(const Cell& cell)
 {
@@ -23,7 +77,8 @@ CellSerializeResult serialize_cell(const Cell& cell)
     header.payload_length =
         static_cast<std::uint32_t>(cell.payload.size());
 
-    if (!validate_header(header).valid()) {
+    if (!validate_header(header).valid() ||
+        !valid_create_framing(header, cell.payload)) {
         return {
             CellSerializeError::invalid_header,
             {}
@@ -111,6 +166,14 @@ CellParseResult deserialize_cell(
             header_size,
             decoded_header.payload_length
         );
+
+    if (!valid_create_framing(
+            decoded_header, payload_bytes)) {
+        return {
+            CellParseError::invalid_header,
+            0
+        };
+    }
 
     decoded_cell.payload.assign(
         payload_bytes.begin(),

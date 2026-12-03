@@ -1,3 +1,14 @@
+#include "native_client_establishment.hpp"
+#include "native_hybrid_client.hpp"
+#include "native_credential_client_flow.hpp"
+#include <aegis/protocol/recursive_extension.hpp>
+#include <limits>
+#include "native_extension_transport.hpp"
+#include "native_admission_encoder.hpp"
+#include <functional>
+#include <aegis/protocol/circuit_extension.hpp>
+#include "tcp_endpoint.hpp"
+
 #include <aegis/crypto/hybrid_confirmation_v2.hpp>
 #include <aegis/crypto/hybrid_signature.hpp>
 #include <aegis/crypto/hybrid_transcript.hpp>
@@ -5,7 +16,11 @@
 #include <aegis/protocol/circuit_created_v2.hpp>
 #include <aegis/protocol/constants.hpp>
 
+#include <openssl/ssl.h>
+
 #include <algorithm>
+#include <csignal>
+#include <memory>
 #include <cstdlib>
 #include <fstream>
 #include <sys/time.h>
@@ -85,11 +100,21 @@ bool send_all(
 bool receive_exact(
     const int socket_fd,
     std::uint8_t* data,
-    const std::size_t size)
+    const std::size_t size,
+    SSL* tls = nullptr)
 {
     std::size_t total_received{0};
 
     while (total_received < size) {
+        if (tls != nullptr) {
+            std::size_t received{};
+            if (SSL_read_ex(tls, data + total_received, size - total_received,
+                            &received) != 1 || received == 0)
+                return false;
+            total_received += received;
+            continue;
+        }
+
         const ssize_t received =
             ::recv(
                 socket_fd,
@@ -119,7 +144,8 @@ bool receive_exact(
 
 bool receive_cell(
     const int socket_fd,
-    aegis::protocol::Cell& cell)
+    aegis::protocol::Cell& cell,
+    SSL* tls = nullptr)
 {
     using namespace aegis::protocol;
 
@@ -128,7 +154,7 @@ bool receive_cell(
     if (!receive_exact(
             socket_fd,
             header_bytes.data(),
-            header_bytes.size())) {
+            header_bytes.size(), tls)) {
 
         return false;
     }
@@ -171,7 +197,7 @@ bool receive_cell(
         if (!receive_exact(
                 socket_fd,
                 wire_cell.data() + old_size,
-                header.payload_length)) {
+                header.payload_length, tls)) {
 
             return false;
         }
@@ -203,62 +229,42 @@ struct RelayEndpoint
 };
 
 [[nodiscard]]
+std::string endpoint_text(std::string_view host, std::string_view port)
+{
+    if (host.find(':') != std::string_view::npos &&
+        !host.starts_with('[')) {
+        return "[" + std::string{host} + "]:" + std::string{port};
+    }
+
+    return std::string{host} + ":" + std::string{port};
+}
+
+[[nodiscard]]
 bool connect_to_endpoint(
     const RelayEndpoint& endpoint,
     int& socket_fd)
 {
-    socket_fd =
-        ::socket(AF_INET, SOCK_STREAM, 0);
+    socket_fd = -1;
+    aegis::relay::TcpEndpoint destination{};
+    if (!aegis::relay::parse_tcp_endpoint(
+            endpoint_text(endpoint.address, std::to_string(endpoint.port)),
+            destination)) {
+        std::cerr << "Invalid address for " << endpoint.relay_id << '\n';
+        return false;
+    }
 
+    socket_fd = ::socket(destination.family, SOCK_STREAM, 0);
     if (socket_fd < 0) {
-        std::cerr
-            << "socket() failed for "
-            << endpoint.relay_id
-            << ": "
-            << std::strerror(errno)
-            << '\n';
-
+        std::cerr << "socket() failed for " << endpoint.relay_id
+                  << ": " << std::strerror(errno) << '\n';
         return false;
     }
 
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port =
-        htons(
-            static_cast<std::uint16_t>(
-                endpoint.port
-            )
-        );
-
-    if (::inet_pton(
-            AF_INET,
-            endpoint.address.data(),
-            &address.sin_addr) != 1) {
-
-        std::cerr
-            << "Invalid address for "
-            << endpoint.relay_id
-            << '\n';
-
-        ::close(socket_fd);
-        socket_fd = -1;
-        return false;
-    }
-
-    if (::connect(
-            socket_fd,
-            reinterpret_cast<sockaddr*>(
-                &address
-            ),
-            sizeof(address)) < 0) {
-
-        std::cerr
-            << "Connection to "
-            << endpoint.relay_id
-            << " failed: "
-            << std::strerror(errno)
-            << '\n';
-
+    if (::connect(socket_fd,
+                  reinterpret_cast<const sockaddr*>(&destination.address),
+                  destination.length) < 0) {
+        std::cerr << "Connection to " << endpoint.relay_id
+                  << " failed: " << std::strerror(errno) << '\n';
         ::close(socket_fd);
         socket_fd = -1;
         return false;
@@ -267,141 +273,624 @@ bool connect_to_endpoint(
     return true;
 }
 
+// Native admission wraps the original cryptographic
+// handshake without modifying its transcript.
+using NativeAdmissionEncoder = std::function<bool(
+    const std::string&,
+    aegis::common::CircuitId,
+    std::span<const std::uint8_t>,
+    std::vector<std::uint8_t>&)>;
+
+template <typename ExchangeCell>
 [[nodiscard]]
-bool establish_hybrid_hop(
-    const RelayEndpoint& endpoint,
+bool establish_hybrid_hop_with_transport(
+    const std::string& relay_id,
     aegis::common::CircuitId circuit_id,
     aegis::common::SequenceNumber sequence,
     const char* trust_directory,
-    aegis::crypto::HopKey& hop_key)
+    const ExchangeCell& exchange_cell,
+    aegis::crypto::HopKey& hop_key,
+    const NativeAdmissionEncoder& native_admission = {})
 {
-    using namespace aegis::crypto;
-    using namespace aegis::protocol;
-    using Sender = HybridConfirmationSender;
-
-    const auto& relay_id = endpoint.relay_id;
-    if (*trust_directory == '\0' || relay_id.empty() || relay_id.size() > 32 ||
+    if (trust_directory == nullptr || *trust_directory == '\0' ||
+        relay_id.empty() || relay_id.size() > 32 ||
         relay_id.find_first_not_of(
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
-            != std::string::npos) {
+            != std::string::npos)
         return false;
-    }
 
-    HybridPublicKeys trusted{};
+    aegis::crypto::HybridPublicKeys trusted{};
     std::ifstream pin(
         std::string(trust_directory) + "/" + relay_id + ".pub",
         std::ios::binary);
     if (!pin.read(reinterpret_cast<char*>(trusted.ed25519.data()),
                   trusted.ed25519.size()) ||
         !pin.read(reinterpret_cast<char*>(trusted.ml_dsa_65.data()),
-                  trusted.ml_dsa_65.size())) {
+                  trusted.ml_dsa_65.size()))
         return false;
-    }
+
     char extra{};
     if (pin.get(extra) || !pin.eof() || pin.bad())
         return false;
 
-    const auto exchange = [&](MessageType request_type, MessageType reply_type,
-                              std::span<const std::uint8_t> payload,
-                              Cell& reply) {
-        Cell request{};
-        request.header.protocol_version = hybrid_protocol_version;
-        request.header.message_type = request_type;
-        request.header.circuit_id = circuit_id;
-        request.header.sequence_number = sequence;
-        request.payload.assign(payload.begin(), payload.end());
-        const auto wire = serialize_cell(request);
-        if (!wire.success())
+    return aegis::client::establish_hybrid_hop_with_trusted_keys(
+        relay_id, circuit_id, sequence, trusted,
+        exchange_cell, hop_key, native_admission);
+}
+
+struct EdgeTls {
+    std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)> context{nullptr, SSL_CTX_free};
+    const char* server_name = nullptr;
+
+    bool configure()
+    {
+        const auto* ca = std::getenv("AEGIS_CLIENT_TLS_CA");
+        const auto* cert = std::getenv("AEGIS_CLIENT_TLS_CERT");
+        const auto* key = std::getenv("AEGIS_CLIENT_TLS_KEY");
+        server_name = std::getenv("AEGIS_EDGE_TLS_NAME");
+        if (!ca && !cert && !key && !server_name)
+            return true;
+        if (!ca || !cert || !key || !server_name || !*server_name)
             return false;
 
-        int fd{-1};
-        if (!connect_to_endpoint(endpoint, fd))
+        context.reset(SSL_CTX_new(TLS_client_method()));
+        if (!context ||
+            SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION) != 1 ||
+            SSL_CTX_load_verify_locations(context.get(), ca, nullptr) != 1 ||
+            SSL_CTX_use_certificate_chain_file(context.get(), cert) != 1 ||
+            SSL_CTX_use_PrivateKey_file(context.get(), key, SSL_FILETYPE_PEM) != 1 ||
+            SSL_CTX_check_private_key(context.get()) != 1)
             return false;
-        struct CloseSocket {
-            int fd;
-            ~CloseSocket() { ::close(fd); }
-        } socket{fd};
 
-        const timeval timeout{3, 0};
-        return ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
-                            &timeout, sizeof(timeout)) == 0 &&
-            ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
-                         &timeout, sizeof(timeout)) == 0 &&
-            send_all(fd, wire.bytes.data(), wire.bytes.size()) &&
-            receive_cell(fd, reply) &&
-            reply.header.protocol_version == hybrid_protocol_version &&
-            reply.header.message_type == reply_type &&
-            reply.header.circuit_id == circuit_id &&
-            reply.header.sequence_number == sequence;
+        SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
+        std::signal(SIGPIPE, SIG_IGN);
+        return true;
+    }
+};
+
+[[nodiscard]]
+bool exchange_direct_cell(
+    const RelayEndpoint& endpoint,
+    const aegis::protocol::Cell& request,
+    aegis::protocol::Cell& reply,
+    const EdgeTls& edge_tls = EdgeTls{})
+{
+    using namespace aegis::protocol;
+    const auto wire = serialize_cell(request);
+    if (!wire.success())
+        return false;
+
+    int fd{-1};
+    if (!connect_to_endpoint(endpoint, fd))
+        return false;
+    struct CloseSocket {
+        int fd;
+        ~CloseSocket() { ::close(fd); }
+    } socket{fd};
+
+    const timeval timeout{3, 0};
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+        return false;
+
+    if (!edge_tls.context)
+        return send_all(fd, wire.bytes.data(), wire.bytes.size()) &&
+            receive_cell(fd, reply);
+
+    std::unique_ptr<SSL, decltype(&SSL_free)> tls{
+        SSL_new(edge_tls.context.get()), SSL_free};
+    if (!tls || SSL_set_fd(tls.get(), fd) != 1 ||
+        SSL_set_tlsext_host_name(tls.get(), edge_tls.server_name) != 1 ||
+#if OPENSSL_VERSION_MAJOR >= 4
+        SSL_set1_dnsname(tls.get(), edge_tls.server_name) != 1 ||
+#else
+        SSL_set1_host(tls.get(), edge_tls.server_name) != 1 ||
+#endif
+        SSL_connect(tls.get()) != 1) {
+        std::cerr << "Edge TLS handshake or identity verification failed\n";
+        return false;
+    }
+
+    std::size_t sent{};
+    return SSL_write_ex(tls.get(), wire.bytes.data(), wire.bytes.size(), &sent) == 1 &&
+        sent == wire.bytes.size() && receive_cell(fd, reply, tls.get());
+}
+
+[[nodiscard]]
+bool establish_hybrid_hop(
+    const RelayEndpoint& endpoint,
+    aegis::common::CircuitId circuit_id,
+    aegis::common::SequenceNumber sequence,
+    const char* trust_directory,
+    aegis::crypto::HopKey& hop_key,
+    const EdgeTls& edge_tls = EdgeTls{})
+{
+    using namespace aegis::protocol;
+
+    const auto exchange_cell = [&](const Cell& request, Cell& reply) {
+        return exchange_direct_cell(endpoint, request, reply, edge_tls);
     };
 
-    X25519KeyPair x25519{};
-    MlKem768KeyPair kem{};
-    if (!x25519_generate_key_pair(x25519) ||
-        !ml_kem_768_generate_key_pair(kem)) {
+    return establish_hybrid_hop_with_transport(
+        endpoint.relay_id, circuit_id, sequence, trust_directory,
+        exchange_cell, hop_key);
+}
+
+// Persistent extension state for one established hop.
+// The owning circuit must retain this state until retirement.
+struct RecursiveClientHop {
+    std::string relay_id;
+    aegis::common::CircuitId circuit_id{};
+    const aegis::crypto::HopKey* key{};
+    aegis::common::SequenceNumber sequence{};
+};
+
+template<typename ExchangeCell>
+[[nodiscard]]
+bool exchange_recursive_extension(
+    std::span<RecursiveClientHop> hops,
+    const std::string& target_id,
+    const aegis::protocol::Cell& request,
+    std::span<const std::uint8_t> grant,
+    const ExchangeCell& exchange_entry,
+    aegis::protocol::Cell& reply,
+    bool require_grant = true)
+{
+    using namespace aegis::protocol;
+    using namespace aegis::crypto;
+
+    reply = {};
+
+    // Current allocator supports three- and four-hop paths.
+    // At most three established hops precede a new target.
+    if (hops.empty() || hops.size() > 3 ||
+        target_id.empty() ||
+        (require_grant && grant.empty()) ||
+        request.header.protocol_version !=
+            hybrid_protocol_version ||
+        request.header.circuit_id == 0 ||
+        request.header.sequence_number == 0 ||
+        (request.header.message_type !=
+            MessageType::circuit_create &&
+         request.header.message_type !=
+            MessageType::circuit_confirm)) {
+
         return false;
     }
 
-    const CircuitCreateV2Payload create{x25519.public_key, kem.public_key};
-    const auto request_bytes = serialize_circuit_create_v2(create);
-    Cell created{};
-    CircuitCreatedV2Payload reply{};
-    if (!exchange(MessageType::circuit_create, MessageType::circuit_created,
-                  request_bytes, created) ||
-        !deserialize_circuit_created_v2(created.payload, reply)) {
-        return false;
+    for (const auto& hop : hops) {
+        if (hop.key == nullptr ||
+            hop.relay_id.empty() ||
+            hop.relay_id == target_id ||
+            hop.circuit_id == 0 ||
+            hop.sequence ==
+                std::numeric_limits<
+                    aegis::common::SequenceNumber>::max()) {
+
+            return false;
+        }
     }
 
-    const HybridHandshakeTranscript transcript{
-        hybrid_protocol_version, circuit_id, relay_id,
-        x25519.public_key, reply.relay_x25519_public_key,
-        kem.public_key, reply.ml_kem_768_ciphertext
+    for (std::size_t i = 0; i < hops.size(); ++i) {
+        for (std::size_t j = i + 1; j < hops.size(); ++j) {
+            if (hops[i].relay_id == hops[j].relay_id)
+                return false;
+        }
+    }
+
+    // Reserve every sequence before encryption.
+    // Failed exchanges must never roll these counters back.
+    for (auto& hop : hops)
+        ++hop.sequence;
+
+    SerializedCircuitExtension plaintext{};
+
+    const HybridExtensionEnvelope frontier{
+        target_id, request
     };
-    const HybridSignature signature{reply.ed25519_signature, reply.ml_dsa_65_signature};
-    HybridTranscriptHash hash{};
-    X25519SharedSecret x25519_secret{};
-    MlKem768SharedSecret kem_secret{};
-    HkdfSha256Key confirmation_key{};
-    if (!compute_hybrid_transcript_hash_v2(transcript, hash) ||
-        !hybrid_verify(trusted, hash, signature) ||
-        !x25519_derive_shared_secret(
-            x25519.private_key, reply.relay_x25519_public_key, x25519_secret) ||
-        !ml_kem_768_decapsulate(
-            kem.private_key, reply.ml_kem_768_ciphertext, kem_secret) ||
-        !derive_hybrid_confirmation_key_v2(
-            x25519_secret, kem_secret, hash, confirmation_key)) {
+
+    const bool encoded = grant.empty()
+        ? serialize_hybrid_extension(
+            frontier,
+            HybridExtensionKind::request,
+            plaintext)
+        : serialize_granted_extension_request(
+            {frontier,
+             std::vector<std::uint8_t>(
+                 grant.begin(), grant.end())},
+            plaintext);
+
+    if (!encoded)
+        return false;
+
+    Cell nested{};
+
+    // Encrypt from the frontier toward the entry.
+    for (std::size_t i = hops.size(); i > 0; --i) {
+        const auto& hop = hops[i - 1];
+
+        if (i != hops.size()) {
+            if (!serialize_recursive_extension(
+                    {std::move(nested)},
+                    RecursiveExtensionKind::request,
+                    plaintext)) {
+
+                return false;
+            }
+        }
+
+        Cell outer{};
+
+        outer.header.protocol_version =
+            hybrid_protocol_version;
+
+        outer.header.message_type =
+            MessageType::circuit_extend;
+
+        outer.header.circuit_id = hop.circuit_id;
+        outer.header.sequence_number = hop.sequence;
+
+        if (!seal_extension_layer(
+                *hop.key,
+                hybrid_protocol_version,
+                hop.circuit_id,
+                hop.sequence,
+                hop.relay_id,
+                ExtensionDirection::request,
+                plaintext,
+                outer.payload)) {
+
+            return false;
+        }
+
+        // Validate actual serialized size before network I/O.
+        const auto wire = serialize_cell(outer);
+
+        if (!wire.success()) {
+            std::cerr
+                << "Recursive extension framing rejected: "
+                << hop.relay_id
+                << " payload bytes="
+                << outer.payload.size()
+                << '\n';
+
+            return false;
+        }
+
+        nested = std::move(outer);
+    }
+
+    Cell response{};
+
+    // Only the entry transport is contacted.
+    if (!exchange_entry(nested, response))
+        return false;
+
+    // Authenticate replies from entry toward frontier.
+    for (std::size_t i = 0; i < hops.size(); ++i) {
+        const auto& hop = hops[i];
+
+        if (response.header.protocol_version !=
+                hybrid_protocol_version ||
+            response.header.message_type !=
+                MessageType::circuit_extended ||
+            response.header.circuit_id !=
+                hop.circuit_id ||
+            response.header.sequence_number !=
+                hop.sequence) {
+
+            return false;
+        }
+
+        plaintext.clear();
+
+        if (!open_extension_layer(
+                *hop.key,
+                hybrid_protocol_version,
+                hop.circuit_id,
+                hop.sequence,
+                hop.relay_id,
+                ExtensionDirection::reply,
+                response.payload,
+                plaintext)) {
+
+            return false;
+        }
+
+        if (i + 1 < hops.size()) {
+            RecursiveExtensionEnvelope decoded{};
+
+            if (!deserialize_recursive_extension(
+                    plaintext,
+                    RecursiveExtensionKind::reply,
+                    decoded)) {
+
+                return false;
+            }
+
+            response = std::move(decoded.downstream);
+
+        } else {
+            HybridExtensionEnvelope decoded{};
+
+            if (!deserialize_hybrid_extension(
+                    plaintext,
+                    HybridExtensionKind::reply,
+                    decoded) ||
+                decoded.relay_id != target_id) {
+
+                return false;
+            }
+
+            response = std::move(decoded.handshake);
+        }
+    }
+
+    const auto expected_type =
+        request.header.message_type ==
+            MessageType::circuit_create
+        ? MessageType::circuit_created
+        : MessageType::circuit_confirmed;
+
+    if (response.header.protocol_version !=
+            hybrid_protocol_version ||
+        response.header.message_type != expected_type ||
+        response.header.circuit_id !=
+            request.header.circuit_id ||
+        response.header.sequence_number !=
+            request.header.sequence_number) {
+
         return false;
     }
 
-    const std::span<const std::uint8_t, 32> key_bytes{
-        confirmation_key.data(), confirmation_key.size()};
-    HybridConfirmationTagV2 client_tag{};
-    HybridTrafficKeys traffic_keys{};
-    if (!verify_hybrid_confirmation_v2(
-            key_bytes, hash, Sender::relay, reply.relay_confirmation) ||
-        !make_hybrid_confirmation_v2(key_bytes, hash, Sender::client, client_tag) ||
-        !derive_hybrid_traffic_keys_v2(
-            x25519_secret, kem_secret, hash, circuit_id, relay_id, traffic_keys)) {
+    reply = std::move(response);
+
+    return true;
+}
+
+
+// Establish a Controller-provided native route exclusively
+// through its first relay. Admission encoders are supplied
+// by the authenticated control-plane integration.
+[[nodiscard]]
+bool establish_native_client_circuit(
+    const RelayEndpoint& entry,
+    std::span<const aegis::client::NativeClientHopPlan> plan,
+    std::span<const NativeAdmissionEncoder> admissions,
+    const char* trust_directory,
+    const EdgeTls& edge_tls,
+    aegis::client::NativeClientEstablishedCircuit& circuit)
+{
+    using namespace aegis::crypto;
+    using namespace aegis::protocol;
+    using namespace aegis::client;
+
+    if (!valid_native_client_plan(plan) ||
+        admissions.size() != plan.size() ||
+        trust_directory == nullptr ||
+        *trust_directory == '\0' ||
+        entry.relay_id != plan.front().relay_id) {
         return false;
     }
 
-    Cell confirmed{};
-    HybridConfirmationTagV2 acknowledgment{};
-    if (!exchange(MessageType::circuit_confirm, MessageType::circuit_confirmed,
-                  client_tag, confirmed) ||
-        confirmed.payload.size() != acknowledgment.size()) {
-        return false;
+    for (const auto& admission : admissions) {
+        if (!admission)
+            return false;
     }
-    std::copy(confirmed.payload.begin(), confirmed.payload.end(), acknowledgment.begin());
-    if (!verify_hybrid_confirmation_v2(
-            key_bytes, hash, Sender::relay_acknowledgment, acknowledgment)) {
+
+    const auto exchange_entry =
+        [&](const Cell& request, Cell& reply) {
+            return exchange_direct_cell(
+                entry, request, reply, edge_tls);
+        };
+
+    return circuit.establish(
+        plan,
+        [&](std::span<const NativeClientHopPlan> route,
+            std::vector<NativeDataHop>& established) {
+
+            std::array<HopKey, 4> keys{};
+            std::array<RecursiveClientHop, 4> recursive{};
+
+            constexpr aegis::common::SequenceNumber
+                handshake_sequence{1};
+
+            for (std::size_t i = 0; i < route.size(); ++i) {
+                const auto& hop = route[i];
+
+                const auto transport =
+                    [&](const Cell& request, Cell& reply) {
+
+                        if (i == 0) {
+                            return exchange_entry(
+                                request, reply);
+                        }
+
+                        return exchange_recursive_extension(
+                            std::span<RecursiveClientHop>(
+                                recursive.data(), i),
+                            hop.relay_id,
+                            request,
+                            hop.incoming_grant,
+                            exchange_entry,
+                            reply,
+                            true);
+                    };
+
+                if (!establish_hybrid_hop_with_transport(
+                        hop.relay_id,
+                        hop.circuit_id,
+                        handshake_sequence,
+                        trust_directory,
+                        transport,
+                        keys[i],
+                        admissions[i])) {
+
+                    std::cerr
+                        << "Native handshake failed at hop "
+                        << i << '\n';
+
+                    return false;
+                }
+
+                recursive[i] = RecursiveClientHop{
+                    hop.relay_id,
+                    hop.circuit_id,
+                    &keys[i],
+                    0
+                };
+            }
+
+            established.reserve(route.size());
+
+            for (std::size_t i = 0; i < route.size(); ++i) {
+                NativeDataHop hop{};
+                hop.relay_id = route[i].relay_id;
+                hop.circuit_id = route[i].circuit_id;
+                hop.key = std::move(keys[i]);
+
+                established.push_back(std::move(hop));
+            }
+
+            return true;
+        });
+}
+
+// Credentials and all expected identities/Trust must already have been
+// authenticated by the Controller delivery/session integration.
+// This operation uses only the entry transport; relay positions stay dynamic.
+[[nodiscard]] bool establish_authenticated_native_client_circuit(
+    const RelayEndpoint& entry,
+    const aegis::control::NativeCredentialSet& credentials,
+    std::string_view expected_session,
+    std::string_view expected_initiator,
+    const aegis::crypto::HybridPublicKeys& initiator_keys,
+    aegis::control::ExtensionGrantDirection direction,
+    std::span<const aegis::control::NativeRelayTrustContext> trusted,
+    const aegis::control::NativeTerminalTrustContext& terminal_trust,
+    const aegis::crypto::Ed25519PrivateKey& identity_ed,
+    const aegis::crypto::MlDsa65PrivateKey& identity_pq,
+    const char* trust_directory,
+    aegis::client::NativeClientEstablishedCircuit& circuit)
+{
+    if (trusted.empty() ||
+        entry.relay_id != trusted.front().relay_id ||
+        trust_directory == nullptr || *trust_directory == '\0')
+        return false;
+
+    return aegis::client::establish_native_credential_flow(
+        credentials, expected_session, expected_initiator,
+        initiator_keys, direction, trusted, terminal_trust,
+        identity_ed, identity_pq, circuit,
+        [&](auto plan, auto admissions, auto& owned) {
+            return establish_native_client_circuit(
+                entry, plan, admissions, trust_directory,
+                EdgeTls{}, owned);
+        });
+}
+
+[[nodiscard]]
+bool run_extension_test(
+    const RelayEndpoint& entry,
+    const RelayEndpoint& target,
+    aegis::common::CircuitId circuit_id)
+{
+    using namespace aegis::crypto;
+    using namespace aegis::protocol;
+
+    const char* trust_directory = std::getenv("AEGIS_HYBRID_TRUST_DIR");
+    if (trust_directory == nullptr || *trust_directory == '\0') {
+        std::cerr << "--extend-test requires AEGIS_HYBRID_TRUST_DIR\n";
         return false;
     }
 
-    static_assert(sizeof(HopKey) == hkdf_sha256_key_size);
-    std::copy_n(traffic_keys.forward_key.data(), traffic_keys.forward_key.size(),
-                hop_key.data());
-    std::cout << relay_id << ": hybrid circuit " << circuit_id << " confirmed\n";
+    EdgeTls edge_tls;
+    if (!edge_tls.configure()) {
+        std::cerr << "Invalid client Edge TLS configuration\n";
+        return false;
+    }
+
+    std::vector<std::uint8_t> signed_grant{};
+    if (const char* grant_path = std::getenv("AEGIS_EXTENSION_GRANT_FILE")) {
+        std::ifstream file(grant_path, std::ios::binary);
+        std::array<char, max_granted_extension_grant_size + 1> bytes{};
+        if (!file) {
+            std::cerr << "Cannot open extension grant file\n";
+            return false;
+        }
+
+        file.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        const auto count = file.gcount();
+        if (!file.eof() || file.bad() || count <= 0 ||
+            static_cast<std::size_t>(count) > max_granted_extension_grant_size) {
+            std::cerr << "Invalid extension grant file size or read error\n";
+            return false;
+        }
+
+        signed_grant.assign(bytes.begin(), bytes.begin() + count);
+    }
+
+    constexpr aegis::common::SequenceNumber handshake_sequence{1};
+    HopKey entry_key{};
+    if (!establish_hybrid_hop(
+            entry, circuit_id, handshake_sequence, trust_directory, entry_key, edge_tls)) {
+        std::cerr << "Entry handshake failed\n";
+        return false;
+    }
+
+    using ExtensionTransport =
+        aegis::client::NativeExtensionTransport<
+            Cell, aegis::common::SequenceNumber>;
+
+    RecursiveClientHop established_hops[] = {
+        {entry.relay_id, circuit_id, &entry_key, 0}
+    };
+
+    ExtensionTransport extension_transport(
+        signed_grant,
+        [&](const Cell& request,
+            Cell& reply,
+            aegis::common::SequenceNumber sequence,
+            std::span<const std::uint8_t> grant) {
+
+            if (established_hops[0].sequence !=
+                    sequence - 1) {
+                return false;
+            }
+
+            const auto exchange_entry =
+                [&](const Cell& outer, Cell& response) {
+                    return exchange_direct_cell(
+                        entry, outer, response, edge_tls);
+                };
+
+            return exchange_recursive_extension(
+                established_hops,
+                target.relay_id,
+                request,
+                grant,
+                exchange_entry,
+                reply,
+                false);
+        },
+        false); // Existing legacy extension experiment only.
+
+    const auto through_entry =
+        [&](const Cell& request, Cell& reply) {
+            return extension_transport.exchange(
+                request, reply);
+        };
+
+    HopKey target_key{};
+    if (!establish_hybrid_hop_with_transport(
+            target.relay_id, circuit_id, handshake_sequence, trust_directory,
+            through_entry, target_key)) {
+        std::cerr << "Downstream handshake through entry failed\n";
+        return false;
+    }
+
+    std::cout << "Extension test passed: " << entry.relay_id
+              << " -> " << target.relay_id << '\n';
     return true;
 }
 
@@ -742,44 +1231,18 @@ int main(int argc, char* argv[])
             }
 
             const std::string endpoint{argv[4]};
+            aegis::relay::TcpEndpoint parsed{};
+            if (!aegis::relay::parse_tcp_endpoint(endpoint, parsed)) {
+                std::cerr << "Invalid ingress endpoint. Use IPv4:PORT or [IPv6]:PORT\n";
+                return EXIT_FAILURE;
+            }
+
             const auto separator = endpoint.rfind(':');
-
-            if (separator == std::string::npos ||
-                separator == 0 ||
-                separator + 1 >= endpoint.size()) {
-                std::cerr << "Invalid ingress endpoint\n";
-                return EXIT_FAILURE;
-            }
-
             ingress_address = endpoint.substr(0, separator);
-
-            in_addr parsed_address{};
-            if (::inet_pton(
-                    AF_INET,
-                    ingress_address.c_str(),
-                    &parsed_address) != 1) {
-                std::cerr << "Invalid ingress IPv4 address\n";
-                return EXIT_FAILURE;
+            if (ingress_address.starts_with('[')) {
+                ingress_address = ingress_address.substr(1, ingress_address.size() - 2);
             }
-
-            try {
-                const std::string port_text =
-                    endpoint.substr(separator + 1);
-                std::size_t consumed{0};
-                const int parsed_port =
-                    std::stoi(port_text, &consumed, 10);
-
-                if (consumed != port_text.size() ||
-                    parsed_port < 1 || parsed_port > 65535) {
-                    throw std::invalid_argument{"invalid port"};
-                }
-
-                ingress_port = parsed_port;
-            }
-            catch (const std::exception&) {
-                std::cerr << "Invalid ingress port\n";
-                return EXIT_FAILURE;
-            }
+            ingress_port = std::stoi(endpoint.substr(separator + 1));
         }
 
         const RelayEndpoint b1{
@@ -838,7 +1301,13 @@ int main(int argc, char* argv[])
         {"127.0.0.1", 7103, "A3"},
     };
 
-    if (argc >= 4 && std::string_view{argv[1]} == "--route") {
+    const bool extension_test =
+        argc >= 2 && std::string_view{argv[1]} == "--extend-test";
+    if (extension_test || (argc >= 4 && std::string_view{argv[1]} == "--route")) {
+        if (extension_test && argc != 5) {
+            std::cerr << "Usage: --extend-test CIRCUIT_ID RELAY_ID,IP,PORT RELAY_ID,IP,PORT\n";
+            return EXIT_FAILURE;
+        }
         route.clear();
         try {
             const std::string id{argv[2]};
@@ -857,15 +1326,16 @@ int main(int argc, char* argv[])
                 if (first == std::string::npos || first == last ||
                     first == 0 || last <= first + 1 || last + 1 == spec.size() ||
                     spec.find(',', first + 1) != last) {
-                    throw std::invalid_argument{"expected RELAY_ID,IPv4,PORT"};
+                    throw std::invalid_argument{"expected RELAY_ID,IP,PORT"};
                 }
 
                 const auto address = spec.substr(first + 1, last - first - 1);
-                in_addr ipv4{};
-                if (::inet_pton(AF_INET, address.c_str(), &ipv4) != 1) {
-                    throw std::invalid_argument{"invalid relay IPv4 address"};
-                }
                 const auto port_text = spec.substr(last + 1);
+                aegis::relay::TcpEndpoint parsed{};
+                if (!aegis::relay::parse_tcp_endpoint(
+                        endpoint_text(address, port_text), parsed)) {
+                    throw std::invalid_argument{"invalid relay address or port"};
+                }
                 const auto port = std::stoi(port_text, &consumed, 10);
                 if (port_text.find_first_not_of("0123456789") != std::string::npos ||
                     consumed != port_text.size() || port < 1 || port > 65535) {
@@ -897,7 +1367,7 @@ int main(int argc, char* argv[])
             std::cerr << "Usage: " << argv[0]
                       << " [--container|--router-test] [circuit-id]\n"
                       << "       " << argv[0]
-                      << " --route CIRCUIT_ID RELAY_ID,IPv4,PORT...\n";
+                      << " --route CIRCUIT_ID RELAY_ID,IP,PORT...\n";
             return EXIT_FAILURE;
         }
 
@@ -949,6 +1419,15 @@ int main(int argc, char* argv[])
     }
     std::cout << "\nCircuit ID: " << circuit_id << '\n';
 
+
+    if (extension_test) {
+        if (route[0].relay_id == route[1].relay_id) {
+            std::cerr << "Extension test requires two distinct relay IDs\n";
+            return EXIT_FAILURE;
+        }
+        return run_extension_test(route[0], route[1], circuit_id)
+            ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
 
     // AEGIS_POLICY_GATE_15B1
     // Mandatory authorization before any normal-path relay handshake.

@@ -1,7 +1,14 @@
+#include <openssl/rand.h>
+#include <aegis/control/native_terminal_initiator_binding.hpp>
+#include <aegis/control/native_terminal_wire.hpp>
 #pragma once
 
 #include <aegis/control/circuit_epoch_coordinator.hpp>
 #include <aegis/control/controller_policy_client.hpp>
+#include <aegis/control/native_grant_issuer.hpp>
+#include <aegis/control/native_allocation_context.hpp>
+#include <aegis/control/native_initiator_binding.hpp>
+#include <optional>
 
 #include <cstdint>
 #include <vector>
@@ -50,6 +57,593 @@ enum class CircuitDirection {
 
 class ControllerCircuitLifecycle {
 public:
+    struct NativeAllocation {
+        AdaptiveRouteSelection selection;
+        std::uint64_t circuit_id{};
+
+        std::vector<std::uint64_t> hop_circuit_ids{};
+
+        [[nodiscard]] std::uint64_t
+        hop_id(std::size_t hop) const noexcept
+        {
+            return hop < hop_circuit_ids.size()
+                ? hop_circuit_ids[hop] : 0;
+        }
+    };
+
+    // Internal Controller operation. The service boundary
+    // must authenticate the requesting session separately.
+    [[nodiscard]] bool allocate_native_initial(
+        const std::string& session_id,
+        CircuitDirection direction,
+        std::uint64_t circuit_id,
+        const RouteEvaluationService& evaluation,
+        const ControllerPolicyClient& policy,
+        std::size_t hop_count)
+    {
+        if (session_id.empty() || circuit_id == 0 ||
+            (direction != CircuitDirection::forward &&
+             direction != CircuitDirection::return_path)) {
+            return false;
+        }
+
+        const Key key{session_id, direction};
+
+        const auto* circuit = find(session_id, direction);
+
+        if (circuit == nullptr ||
+            circuit->state() != CircuitSecurityState::pending ||
+            native_allocations_.contains(key) ||
+            routes_.contains(key) ||
+            used_native_circuit_ids_.contains(circuit_id)) {
+            return false;
+        }
+
+        std::vector<RouteCandidate> occupied;
+
+        for (const auto& [existing_key, route] : routes_) {
+            (void)existing_key;
+            occupied.push_back(RouteCandidate{route});
+        }
+
+        for (const auto& [existing_key, route] : staged_routes_) {
+            (void)existing_key;
+            occupied.push_back(RouteCandidate{route});
+        }
+
+        AdaptiveRouteAllocator allocator{};
+
+        auto selection = allocator.select(
+            evaluation,
+            std::chrono::steady_clock::now(),
+            std::chrono::seconds{30},
+            hop_count,
+            occupied);
+
+        if (!selection) {
+            return false;
+        }
+
+        for (const auto& relay : selection->route.relay_ids) {
+            if (relay_quarantined(relay)) {
+                return false;
+            }
+        }
+
+        std::vector<std::uint64_t> hop_ids{circuit_id};
+
+        while (hop_ids.size() <
+               selection->route.relay_ids.size()) {
+
+            std::uint64_t candidate{};
+            bool accepted = false;
+
+            for (unsigned attempt = 0;
+                 attempt < 128; ++attempt) {
+
+                if (RAND_bytes(
+                        reinterpret_cast<unsigned char*>(
+                            &candidate),
+                        sizeof(candidate)) != 1) {
+                    return false;
+                }
+
+                if (candidate != 0 &&
+                    !used_native_circuit_ids_.contains(candidate) &&
+                    std::find(
+                        hop_ids.begin(),
+                        hop_ids.end(),
+                        candidate) == hop_ids.end()) {
+                    accepted = true;
+                    break;
+                }
+            }
+
+            if (!accepted)
+                return false;
+
+            hop_ids.push_back(candidate);
+        }
+
+        if (!bind_policy_approved_initial_route(
+                session_id,
+                direction,
+                selection->route.relay_ids,
+                policy)) {
+            return false;
+        }
+
+        native_allocations_.emplace(
+            key, NativeAllocation{
+                *selection, circuit_id, hop_ids});
+
+        used_native_circuit_ids_.insert(
+            hop_ids.begin(), hop_ids.end());
+
+        return true;
+    }
+
+    [[nodiscard]] std::optional<NativeAllocation>
+    native_allocation(
+        const std::string& session_id,
+        CircuitDirection direction) const
+    {
+        const Key key{session_id, direction};
+
+        const auto it = native_allocations_.find(key);
+
+        if (it == native_allocations_.end()) {
+            return std::nullopt;
+        }
+
+        const auto* circuit = find(session_id, direction);
+
+        if (circuit == nullptr ||
+            circuit->state() != CircuitSecurityState::pending) {
+            return std::nullopt;
+        }
+
+        const auto route = routes_.find(key);
+
+        if (route == routes_.end() ||
+            route->second != it->second.selection.route.relay_ids) {
+            return std::nullopt;
+        }
+
+        for (const auto& relay : route->second) {
+            if (relay_quarantined(relay)) {
+                return std::nullopt;
+            }
+        }
+
+        return it->second;
+    }
+
+    // Only the retained allocation is used for grant issuance.
+    // No caller-supplied route or wire circuit ID is accepted.
+
+
+    // The caller must resolve the initiator through authenticated
+    // Trust state and authorize access to the owning session.
+    // Never populate these credentials from an unverified request.
+    [[nodiscard]] bool issue_owned_initiator_authorization(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        std::size_t hop,
+        const std::string& issuer_key_id,
+        bool use_ipv6,
+        const std::string& trusted_initiator_id,
+        const crypto::HybridPublicKeys& trusted_initiator_keys,
+        const crypto::Ed25519PrivateKey& allocation_ed25519,
+        const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
+        SignedNativeAllocationContext& allocation_output,
+        NativeInitiatorBinding& initiator_output) const
+    {
+        SignedNativeAllocationContext allocation_context{};
+
+        if (!issue_owned_allocation_context(
+                session_id,
+                direction,
+                evaluation,
+                hop,
+                issuer_key_id,
+                use_ipv6,
+                allocation_ed25519,
+                allocation_ml_dsa,
+                allocation_context)) {
+            return false;
+        }
+
+        NativeInitiatorBinding initiator{};
+
+        initiator.allocation =
+            allocation_context.expected_binding;
+
+        initiator.initiator_id =
+            trusted_initiator_id;
+
+        initiator.initiator_keys =
+            trusted_initiator_keys;
+
+        if (!sign_native_initiator_binding(
+                initiator,
+                allocation_ed25519,
+                allocation_ml_dsa)) {
+            return false;
+        }
+
+        allocation_output = std::move(allocation_context);
+        initiator_output = std::move(initiator);
+
+        return true;
+    }
+
+
+    // Boundary information must originate from an independently
+    // authenticated Directory/Trust topology record.
+    // Never populate it from an untrusted circuit request.
+
+
+    // The service caller must authenticate session ownership
+    // and resolve the initiator from authoritative Trust.
+    // Never obtain trusted credentials from request payloads.
+
+    [[nodiscard]] bool issue_owned_terminal_initiator(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        std::size_t hop,
+        const NativeTerminalTrustContext& boundary_context,
+        std::string_view trusted_initiator_id,
+        const crypto::HybridPublicKeys& trusted_initiator_keys,
+        const crypto::Ed25519PrivateKey& allocation_ed25519,
+        const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
+        SignedNativeTerminalAuthorization& authorization,
+        NativeTerminalInitiatorBinding& ownership) const
+    {
+        SignedNativeTerminalAuthorization candidate_auth{};
+
+        if (!issue_owned_terminal_authorization(
+                session_id,
+                direction,
+                evaluation,
+                hop,
+                boundary_context,
+                allocation_ed25519,
+                allocation_ml_dsa,
+                candidate_auth)) {
+            return false;
+        }
+
+        NativeTerminalInitiatorBinding candidate_owner{};
+
+        candidate_owner.terminal =
+            candidate_auth.binding;
+
+        candidate_owner.initiator_id =
+            std::string(trusted_initiator_id);
+
+        candidate_owner.initiator_keys =
+            trusted_initiator_keys;
+
+        if (!sign_native_terminal_initiator_binding(
+                candidate_owner,
+                allocation_ed25519,
+                allocation_ml_dsa)) {
+            return false;
+        }
+
+        const auto seconds =
+            std::chrono::duration_cast<
+                std::chrono::seconds>(
+                    std::chrono::system_clock::now()
+                        .time_since_epoch()).count();
+
+        if (seconds <= 0) {
+            return false;
+        }
+
+        const auto allocation =
+            native_allocation(session_id, direction);
+
+        if (!allocation ||
+            allocation->hop_id(
+                allocation->hop_circuit_ids.size() - 1) !=
+                candidate_auth.binding.circuit_id) {
+            return false;
+        }
+
+        const auto expected_direction =
+            direction == CircuitDirection::forward
+                ? ExtensionGrantDirection::outbound
+                : ExtensionGrantDirection::return_path;
+
+        if (!verify_native_terminal_initiator_binding(
+                candidate_owner,
+                candidate_auth,
+                boundary_context,
+                allocation->hop_id(
+                    allocation->hop_circuit_ids.size() - 1),
+                expected_direction,
+                trusted_initiator_id,
+                trusted_initiator_keys,
+                static_cast<std::uint64_t>(seconds))) {
+            return false;
+        }
+
+        authorization = std::move(candidate_auth);
+        ownership = std::move(candidate_owner);
+
+        return true;
+    }
+
+    [[nodiscard]] bool issue_owned_terminal_authorization(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        std::size_t hop,
+        const NativeTerminalTrustContext& boundary_context,
+        const crypto::Ed25519PrivateKey& allocation_ed25519,
+        const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
+        SignedNativeTerminalAuthorization& output) const
+    {
+        if (direction != CircuitDirection::forward &&
+            direction != CircuitDirection::return_path) {
+            return false;
+        }
+
+        const auto allocation =
+            native_allocation(session_id, direction);
+
+        if (!allocation) {
+            return false;
+        }
+
+        const auto& selection = allocation->selection;
+        const auto& route = selection.route;
+
+        // Only the actual last relay of the owned route
+        // may receive terminal authorization.
+
+        if (route.relay_ids.empty() ||
+            hop >= route.relay_ids.size() ||
+            hop != route.relay_ids.size() - 1 ||
+            selection.inventory_generation == 0 ||
+            selection.inventory_generation !=
+                evaluation.inventory_generation()) {
+            return false;
+        }
+
+        const auto steady_now =
+            std::chrono::steady_clock::now();
+
+        if (!evaluation.evaluate(
+                route,
+                steady_now,
+                std::chrono::seconds{30},
+                RouteOperatingMode::normal).approved()) {
+            return false;
+        }
+
+        const auto* relay =
+            evaluation.directory().find(
+                route.relay_ids[hop]);
+
+        if (relay == nullptr ||
+            relay->instance_id.empty()) {
+            return false;
+        }
+
+        const auto& trusted = boundary_context.relay;
+
+        if (trusted.inventory_generation !=
+                selection.inventory_generation ||
+            trusted.relay_id != relay->relay_id ||
+            trusted.relay_instance_id !=
+                relay->instance_id ||
+            trusted.issuer_key_id.empty()) {
+            return false;
+        }
+
+        const auto expected_boundary =
+            direction == CircuitDirection::forward
+                ? NativeBoundary::exit
+                : NativeBoundary::edge;
+
+        if (boundary_context.boundary !=
+                expected_boundary) {
+            return false;
+        }
+
+        const auto seconds =
+            std::chrono::duration_cast<
+                std::chrono::seconds>(
+                    std::chrono::system_clock::now()
+                        .time_since_epoch()).count();
+
+        if (seconds <= 0) {
+            return false;
+        }
+
+        const auto now =
+            static_cast<std::uint64_t>(seconds);
+
+        if (now >
+            std::numeric_limits<std::uint64_t>::max()
+                - 60) {
+            return false;
+        }
+
+        NativeTerminalBinding binding{};
+
+        binding.issuer_key_id =
+            trusted.issuer_key_id;
+
+        binding.circuit_id =
+            allocation->hop_id(
+                allocation->hop_circuit_ids.size() - 1);
+
+        binding.direction =
+            direction == CircuitDirection::forward
+                ? ExtensionGrantDirection::outbound
+                : ExtensionGrantDirection::return_path;
+
+        binding.inventory_generation =
+            selection.inventory_generation;
+
+        binding.relay_id = relay->relay_id;
+        binding.relay_instance_id = relay->instance_id;
+
+        binding.boundary = expected_boundary;
+
+        binding.boundary_id =
+            boundary_context.boundary_id;
+
+        binding.boundary_instance_id =
+            boundary_context.boundary_instance_id;
+
+        binding.boundary_address =
+            boundary_context.boundary_address;
+
+        binding.boundary_port =
+            boundary_context.boundary_port;
+
+        binding.expires_at_unix_seconds = now + 60;
+
+        SignedNativeTerminalAuthorization candidate{};
+
+        if (!sign_native_terminal_authorization(
+                binding,
+                allocation_ed25519,
+                allocation_ml_dsa,
+                candidate)) {
+            return false;
+        }
+
+        // Verify against the independently supplied
+        // trusted issuer before releasing authorization.
+
+        if (!verify_native_terminal_authorization(
+                candidate,
+                boundary_context,
+                binding.circuit_id,
+                binding.direction,
+                now)) {
+            return false;
+        }
+
+        output = std::move(candidate);
+
+        return true;
+    }
+
+    [[nodiscard]] bool issue_owned_allocation_context(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        std::size_t hop,
+        const std::string& issuer_key_id,
+        bool use_ipv6,
+        const crypto::Ed25519PrivateKey& allocation_ed25519,
+        const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
+        SignedNativeAllocationContext& output) const
+    {
+        const auto allocation =
+            native_allocation(session_id, direction);
+
+        if (!allocation) {
+            return false;
+        }
+
+        if (direction != CircuitDirection::forward &&
+            direction != CircuitDirection::return_path) {
+            return false;
+        }
+
+        const auto grant_direction =
+            direction == CircuitDirection::forward
+                ? ExtensionGrantDirection::outbound
+                : ExtensionGrantDirection::return_path;
+
+        auto binding = derive_native_extension_binding(
+            evaluation,
+            allocation->selection,
+            hop,
+            allocation->hop_id(hop),
+            grant_direction,
+            issuer_key_id,
+            use_ipv6,
+            std::chrono::steady_clock::now(),
+            std::chrono::seconds{30},
+            allocation->hop_id(hop + 1));
+
+        if (!binding) {
+            return false;
+        }
+
+        const auto seconds =
+            std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now()
+                    .time_since_epoch()).count();
+
+        if (seconds <= 0) {
+            return false;
+        }
+
+        const auto now = static_cast<std::uint64_t>(seconds);
+
+        if (now >
+            std::numeric_limits<std::uint64_t>::max() - 60) {
+            return false;
+        }
+
+        binding->expires_at_unix_seconds = now + 60;
+
+        return sign_native_allocation_context(
+            *binding,
+            allocation_ed25519,
+            allocation_ml_dsa,
+            output);
+    }
+
+    [[nodiscard]] bool issue_owned_native_grant(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        std::size_t hop,
+        const std::string& issuer_key_id,
+        bool use_ipv6,
+        const crypto::Ed25519PrivateKey& ed25519,
+        const crypto::MlDsa65PrivateKey& ml_dsa,
+        SignedExtensionGrantV1& output) const
+    {
+        const auto allocation =
+            native_allocation(session_id, direction);
+
+        if (!allocation) {
+            return false;
+        }
+
+        const auto grant_direction =
+            direction == CircuitDirection::forward
+                ? ExtensionGrantDirection::outbound
+                : ExtensionGrantDirection::return_path;
+
+        return issue_native_extension_grant(
+            evaluation,
+            allocation->selection,
+            hop,
+            allocation->hop_id(hop),
+            grant_direction,
+            issuer_key_id,
+            use_ipv6,
+            ed25519,
+            ml_dsa,
+            output,
+            allocation->hop_id(hop + 1));
+    }
+
     [[nodiscard]] bool create(
         const std::string& session_id,
         CircuitDirection direction)
@@ -461,6 +1055,8 @@ private:
         return it == circuits_.end() ? nullptr : &it->second;
     }
 
+    std::map<Key, NativeAllocation> native_allocations_{};
+    std::set<std::uint64_t> used_native_circuit_ids_{};
     std::map<Key, CircuitEpochCoordinator> circuits_{};
     std::map<Key, std::vector<std::string>> routes_{};
     std::map<Key, std::vector<std::string>> staged_routes_{};

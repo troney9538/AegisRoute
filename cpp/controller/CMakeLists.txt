@@ -11,6 +11,7 @@ target_link_libraries(
         AegisRoute::Common
         AegisRoute::Control
         AegisRoute::Persistence
+        AegisRoute::Crypto
 )
 
 target_compile_features(

@@ -2,8 +2,11 @@
 #include "../../relay/src/tcp_listener.hpp"
 
 #include <aegis/common/version.hpp>
+#include <aegis/control/controller_circuit_lifecycle.hpp>
 #include <aegis/protocol/cell_serialization.hpp>
 #include <aegis/protocol/constants.hpp>
+
+#include <openssl/ssl.h>
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -14,16 +17,47 @@
 
 #include <array>
 #include <cerrno>
+#include <charconv>
+#include <optional>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <csignal>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace
 {
+
+using TlsContext = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+using TlsConnection = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+bool configure_edge_tls(TlsContext& context)
+{
+    const auto* ca = std::getenv("AEGIS_EDGE_TLS_CA");
+    const auto* cert = std::getenv("AEGIS_EDGE_TLS_CERT");
+    const auto* key = std::getenv("AEGIS_EDGE_TLS_KEY");
+    if (!ca && !cert && !key)
+        return true;
+    if (!ca || !cert || !key)
+        return false;
+
+    context.reset(SSL_CTX_new(TLS_server_method()));
+    if (!context ||
+        SSL_CTX_set_min_proto_version(context.get(), TLS1_3_VERSION) != 1 ||
+        SSL_CTX_load_verify_locations(context.get(), ca, nullptr) != 1 ||
+        SSL_CTX_use_certificate_chain_file(context.get(), cert) != 1 ||
+        SSL_CTX_use_PrivateKey_file(context.get(), key, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(context.get()) != 1)
+        return false;
+
+    SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                       nullptr);
+    return true;
+}
 
 struct RouterConfig
 {
@@ -33,6 +67,9 @@ struct RouterConfig
     std::string next_hop_address{};
     aegis::relay::TcpEndpoint next_hop{};
     bool listen_dual_stack{false};
+    std::optional<aegis::control::ControllerPolicyClient> edge_policy{};
+    std::vector<std::string> edge_route{};
+    aegis::common::CircuitId edge_circuit_id{};
 
     [[nodiscard]]
     bool has_next_hop() const noexcept
@@ -40,6 +77,39 @@ struct RouterConfig
         return next_hop.length != 0;
     }
 };
+
+bool configure_edge_policy(RouterConfig& config, bool tls_enabled)
+{
+    const auto* socket = std::getenv("AEGIS_EDGE_POLICY_SOCKET");
+    const auto* route = std::getenv("AEGIS_EDGE_POLICY_ROUTE");
+    const auto* circuit = std::getenv("AEGIS_EDGE_POLICY_CIRCUIT_ID");
+    if (!socket && !route && !circuit)
+        return true;
+    if (!tls_enabled || !socket || socket[0] != '/' || !route || !circuit)
+        return false;
+
+    const std::string_view circuit_text{circuit};
+    const auto end = circuit_text.data() + circuit_text.size();
+    const auto parsed = std::from_chars(circuit_text.data(), end, config.edge_circuit_id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || config.edge_circuit_id == 0)
+        return false;
+
+    std::string_view remaining{route};
+    for (;;) {
+        const auto separator = remaining.find(',');
+        config.edge_route.emplace_back(remaining.substr(0, separator));
+        if (separator == std::string_view::npos)
+            break;
+        if (config.edge_route.size() == 4)
+            return false;
+        remaining.remove_prefix(separator + 1);
+    }
+    if (!aegis::control::valid_controller_route(config.edge_route))
+        return false;
+
+    config.edge_policy.emplace(socket);
+    return true;
+}
 
 void print_usage(const char* program)
 {
@@ -126,11 +196,19 @@ bool parse_arguments(
 bool send_all(
     int socket_fd,
     const std::uint8_t* data,
-    std::size_t size)
+    std::size_t size,
+    SSL* tls = nullptr)
 {
     std::size_t sent{0};
 
     while (sent < size) {
+        if (tls) {
+            std::size_t written{};
+            if (SSL_write_ex(tls, data + sent, size - sent, &written) != 1 || !written)
+                return false;
+            sent += written;
+            continue;
+        }
         const auto result = ::send(
             socket_fd,
             data + sent,
@@ -158,11 +236,19 @@ bool send_all(
 bool receive_exact(
     int socket_fd,
     std::uint8_t* data,
-    std::size_t size)
+    std::size_t size,
+    SSL* tls = nullptr)
 {
     std::size_t received{0};
 
     while (received < size) {
+        if (tls) {
+            std::size_t count{};
+            if (SSL_read_ex(tls, data + received, size - received, &count) != 1 || !count)
+                return false;
+            received += count;
+            continue;
+        }
         const auto result = ::recv(
             socket_fd,
             data + received,
@@ -191,7 +277,8 @@ bool forward_wire_cell(
     const RouterConfig& config,
     int upstream_fd,
     const aegis::protocol::Cell& incoming_cell,
-    const std::vector<std::uint8_t>& wire)
+    const std::vector<std::uint8_t>& wire,
+    SSL* upstream_tls)
 {
     const int socket_fd = ::socket(
         config.next_hop.family,
@@ -252,6 +339,9 @@ bool forward_wire_cell(
         break;
     case MessageType::circuit_confirm:
         expected_response = MessageType::circuit_confirmed;
+        break;
+    case MessageType::circuit_extend:
+        expected_response = MessageType::circuit_extended;
         break;
     default:
 
@@ -369,7 +459,8 @@ bool forward_wire_cell(
     if (!send_all(
             upstream_fd,
             response_wire.data(),
-            response_wire.size())) {
+            response_wire.size(),
+            upstream_tls)) {
 
         std::cerr
             << "Router "
@@ -390,8 +481,23 @@ bool forward_wire_cell(
 
 bool process_connection(
     int connection_fd,
-    const RouterConfig& config)
+    const RouterConfig& config,
+    SSL_CTX* tls_context)
 {
+    TlsConnection tls{nullptr, SSL_free};
+    if (tls_context) {
+        const timeval timeout{3, 0};
+        if (::setsockopt(connection_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+            ::setsockopt(connection_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0)
+            return false;
+        tls.reset(SSL_new(tls_context));
+        if (!tls || SSL_set_fd(tls.get(), connection_fd) != 1 || SSL_accept(tls.get()) != 1) {
+            std::cerr << "Edge TLS authentication failed\n";
+            return false;
+        }
+        std::cout << "Edge TLS client authenticated\n";
+    }
+
     constexpr std::size_t header_size{28};
 
     std::array<std::uint8_t, header_size> header{};
@@ -399,7 +505,8 @@ bool process_connection(
     if (!receive_exact(
             connection_fd,
             header.data(),
-            header.size())) {
+            header.size(),
+            tls.get())) {
         std::cerr
             << "Router "
             << config.router_id
@@ -437,7 +544,8 @@ bool process_connection(
         !receive_exact(
             connection_fd,
             wire.data() + header_size,
-            payload_length)) {
+            payload_length,
+            tls.get())) {
         std::cerr
             << "Router "
             << config.router_id
@@ -485,11 +593,19 @@ bool process_connection(
         << cell.payload.size()
         << '\n';
 
+    if (config.edge_policy &&
+        (cell.header.circuit_id != config.edge_circuit_id ||
+         !config.edge_policy->approve(config.edge_route))) {
+        std::cerr << "Edge forwarding denied by circuit or route policy\n";
+        return false;
+    }
+
     return forward_wire_cell(
         config,
         connection_fd,
         cell,
-        wire);
+        wire,
+        tls.get());
 }
 
 } // namespace
@@ -503,6 +619,18 @@ int main(int argc, char* argv[])
      */
     std::cout << std::unitbuf;
     RouterConfig config{};
+    TlsContext tls_context{nullptr, SSL_CTX_free};
+    if (!configure_edge_tls(tls_context)) {
+        std::cerr << "Invalid Edge TLS configuration\n";
+        return EXIT_FAILURE;
+    }
+    if (tls_context)
+        std::signal(SIGPIPE, SIG_IGN);
+
+    if (!configure_edge_policy(config, static_cast<bool>(tls_context))) {
+        std::cerr << "Invalid Edge policy configuration\n";
+        return EXIT_FAILURE;
+    }
 
     if (!parse_arguments(argc, argv, config)) {
         print_usage(argv[0]);
@@ -669,7 +797,8 @@ int main(int argc, char* argv[])
 
         if (!process_connection(
                 connection_fd,
-                config)) {
+                config,
+                tls_context.get())) {
             std::cerr
                 << "Router "
                 << config.router_id

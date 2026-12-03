@@ -1,3 +1,7 @@
+find_package(SQLite3 REQUIRED)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/tests/native_process.cmake")
+
 add_executable(
     aegis-relay
     src/main.cpp
@@ -6,9 +10,12 @@ add_executable(
 target_link_libraries(
     aegis-relay
     PRIVATE
+        AegisRoute::Control
         AegisRoute::Common
         AegisRoute::Protocol
         AegisRoute::Crypto
+        AegisRoute::Persistence
+        SQLite3::SQLite3
 )
 
 target_compile_features(
@@ -25,6 +32,7 @@ add_executable(
 target_link_libraries(
     aegis-circuit-state-test
     PRIVATE
+        AegisRoute::Control
         AegisRoute::Common
         AegisRoute::Crypto
 )
@@ -143,5 +151,102 @@ if(BUILD_TESTING)
     add_test(
         NAME aegis-tcp-endpoint-test
         COMMAND aegis-tcp-endpoint-test
+    )
+endif()
+
+target_link_libraries(aegis-relay PRIVATE AegisRoute::Control)
+
+if(BUILD_TESTING)
+    add_executable(
+        aegis-native-forwarding-state-test
+        src/native_forwarding_state_test.cpp
+    )
+
+    target_link_libraries(
+        aegis-native-forwarding-state-test
+        PRIVATE
+            AegisRoute::Control
+            aegis-common
+            aegis-crypto
+    )
+
+    target_compile_options(
+        aegis-native-forwarding-state-test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror
+    )
+
+    add_test(
+        NAME aegis-native-forwarding-state-test
+        COMMAND aegis-native-forwarding-state-test
+    )
+endif()
+
+if(BUILD_TESTING)
+    add_executable(
+        aegis-native-trust-receiver-test
+        src/native_trust_receiver_test.cpp
+    )
+
+    target_link_libraries(
+        aegis-native-trust-receiver-test
+        PRIVATE
+            AegisRoute::Control
+            AegisRoute::Common
+            AegisRoute::Protocol
+            AegisRoute::Crypto
+    )
+
+    target_compile_features(
+        aegis-native-trust-receiver-test
+        PRIVATE cxx_std_23
+    )
+
+    target_compile_options(
+        aegis-native-trust-receiver-test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror
+    )
+
+    add_test(
+        NAME aegis-native-trust-receiver-test
+        COMMAND aegis-native-trust-receiver-test
+    )
+endif()
+
+if(BUILD_TESTING)
+    find_package(SQLite3 REQUIRED)
+
+    target_link_libraries(
+        aegis-native-trust-receiver-test
+        PRIVATE SQLite3::SQLite3
+    )
+endif()
+
+if(BUILD_TESTING)
+    add_executable(
+        aegis-native-terminal-session-test
+        src/native_terminal_session_test.cpp
+    )
+
+    target_link_libraries(
+        aegis-native-terminal-session-test
+        PRIVATE
+            AegisRoute::Control
+            AegisRoute::Common
+            AegisRoute::Crypto
+    )
+
+    target_compile_features(
+        aegis-native-terminal-session-test
+        PRIVATE cxx_std_23
+    )
+
+    target_compile_options(
+        aegis-native-terminal-session-test
+        PRIVATE -Wall -Wextra -Wpedantic -Werror
+    )
+
+    add_test(
+        NAME aegis-native-terminal-session-test
+        COMMAND aegis-native-terminal-session-test
     )
 endif()

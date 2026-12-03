@@ -18,4 +18,16 @@ inline constexpr std::uint32_t max_payload_size{
     64U * 1024U
 };
 
+// Native admission contains a hybrid CREATE request
+// and independently authenticated control-plane credentials.
+inline constexpr std::size_t min_native_create_payload_size{
+    1216U + 5U
+};
+
+// Bound recursive extension framing by the existing
+// global protocol payload ceiling.
+inline constexpr std::size_t max_native_extension_payload_size{
+    max_payload_size
+};
+
 } // namespace aegis::protocol

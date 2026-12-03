@@ -38,8 +38,11 @@ public:
     [[nodiscard]]
     bool permits_socket(int connected_socket) const noexcept
     {
-        const auto peer =
-            authenticate_unix_peer_v1(connected_socket);
+        // A host or sibling container caller may have no visible PID.
+        // Read-only status still requires the kernel-reported UID below.
+        const auto peer = authenticate_unix_peer_v1(
+            connected_socket, UnixPeerPidPolicyV1::allow_namespace_hidden
+        );
 
         if (!peer)
             return false;

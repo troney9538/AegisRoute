@@ -1,3 +1,4 @@
+#include "native_publication.hpp"
 #include <aegis/common/version.hpp>
 #include <aegis/control/service_identity.hpp>
 #include <aegis/trust/admin_status_dispatch_v1.hpp>
@@ -14,6 +15,7 @@
 #include <optional>
 #include <string>
 
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -117,6 +119,19 @@ int main()
             std::optional<uid_t>{10001}
         };
 
+    aegis::trust::NativePublication publication;
+
+    if (!publication.initialize()) {
+        std::cerr
+            << "Native Trust publication initialization failed\n";
+        return EXIT_FAILURE;
+    }
+
+    if (publication.enabled()) {
+        std::cout
+            << "Native Trust publication initialized\n";
+    }
+
     const std::string socket_path(configured_socket);
 
     if (socket_path.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -214,7 +229,42 @@ int main()
         << "Status: running\n"
         << std::flush;
 
+    bool publication_available = true;
+
     while (running) {
+        if (publication.enabled()) {
+            const bool refreshed = publication.refresh();
+
+            if (refreshed != publication_available) {
+                std::cout
+                    << "Native Trust publication: "
+                    << (refreshed ? "AVAILABLE" : "UNAVAILABLE")
+                    << '\n' << std::flush;
+
+                publication_available = refreshed;
+            }
+
+            pollfd ready{};
+            ready.fd = listener;
+            ready.events = POLLIN;
+
+            const int result = ::poll(&ready, 1, 1000);
+
+            if (result < 0) {
+                if (errno == EINTR)
+                    continue;
+
+                std::perror("poll");
+                break;
+            }
+
+            if (result == 0)
+                continue;
+
+            if (!(ready.revents & POLLIN))
+                break;
+        }
+
         const int client =
             ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
 

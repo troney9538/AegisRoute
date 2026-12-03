@@ -9,6 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace aegis::control {
 
@@ -102,6 +103,19 @@ public:
     std::size_t size() const noexcept
     {
         return records_.size();
+    }
+
+    [[nodiscard]]
+    std::vector<RelayRecord> snapshot() const
+    {
+        std::vector<RelayRecord> result;
+        result.reserve(records_.size());
+
+        for (const auto& entry : records_) {
+            result.push_back(entry.second);
+        }
+
+        return result;
     }
 
 private:
