@@ -1,5 +1,8 @@
 #include <aegis/control/controller_circuit_lifecycle.hpp>
 #include "trust_status_client.hpp"
+#include "native_credential_listener.hpp"
+#include "native_session_enrollment_runtime.hpp"
+#include "native_route_inputs.hpp"
 #include <aegis/common/version.hpp>
 #include <aegis/control/service_identity.hpp>
 #include <aegis/persistence/managed_sqlite_connection.hpp>
@@ -9,6 +12,8 @@
 #include <iostream>
 #include <string>
 #include <utility>
+#include <charconv>
+#include <limits>
 
 #include <unistd.h>
 
@@ -114,6 +119,119 @@ int main()
     std::signal(SIGTERM, handle_signal);
     std::signal(SIGINT, handle_signal);
 
+    aegis::control::NativeControllerSessions native_sessions;
+    std::unique_ptr<aegis::controller::NativeCredentialListener> credential_listener;
+    std::unique_ptr<aegis::controller::NativeSessionEnrollmentRuntime> enrollment_runtime;
+    std::unique_ptr<aegis::controller::NativeCredentialListener> enrollment_listener;
+    std::unique_ptr<aegis::controller::NativeRouteInputs> route_inputs;
+    std::unique_ptr<aegis::controller::NativeCredentialListener> route_input_listener;
+    const char* credential_socket = std::getenv("AEGIS_NATIVE_CREDENTIAL_SOCKET");
+    const char* credential_gid = std::getenv("AEGIS_NATIVE_CREDENTIAL_GID");
+    std::optional<gid_t> client_group;
+    if (credential_gid != nullptr) {
+        const std::string_view text{credential_gid};
+        std::uint64_t value{};
+        const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (credential_socket == nullptr || text.empty() || parsed.ec != std::errc{} ||
+            parsed.ptr != text.data() + text.size() || value == 0 ||
+            value >= std::numeric_limits<gid_t>::max()) {
+            std::cerr << "Invalid native credential client group configuration\n";
+            return EXIT_FAILURE;
+        }
+        client_group = static_cast<gid_t>(value);
+    }
+    if (credential_socket != nullptr) {
+        if (::geteuid() != 10001 || credential_socket[0] != '/') {
+            std::cerr << "Native credential listener requires service UID 10001 and an absolute socket path\n";
+            return EXIT_FAILURE;
+        }
+        credential_listener = std::make_unique<aegis::controller::NativeCredentialListener>(native_sessions);
+        if (!credential_listener->initialize(credential_socket, client_group)) {
+            std::cerr << "Native credential listener initialization failed\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "Native credential listener: bound; enrolled sessions=0; issuance unavailable\n";
+    }
+
+    const char* enrollment_socket = std::getenv("AEGIS_NATIVE_ENROLLMENT_SOCKET");
+    const char* client_config = std::getenv("AEGIS_NATIVE_CLIENT_CONFIG");
+    if (enrollment_socket != nullptr || client_config != nullptr) {
+        if (!credential_listener || !enrollment_socket || !client_config || client_config[0] != '/') {
+            std::cerr << "Native enrollment requires credential listener, enrollment socket and root-owned client config\n";
+            return EXIT_FAILURE;
+        }
+        enrollment_runtime = std::make_unique<aegis::controller::NativeSessionEnrollmentRuntime>(
+            circuit_lifecycle, client_config);
+        if (!enrollment_runtime->initialize()) {
+            std::cerr << "Native client identity pin initialization failed\n";
+            return EXIT_FAILURE;
+        }
+        enrollment_listener = std::make_unique<aegis::controller::NativeCredentialListener>(
+            [&enrollment_runtime](int fd) { return enrollment_runtime->serve(fd); });
+        if (!enrollment_listener->initialize(enrollment_socket, client_group)) {
+            std::cerr << "Native session enrollment listener initialization failed\n";
+            return EXIT_FAILURE;
+        }
+        std::cout << "Native session enrollment: enabled; route allocation and credential issuance unavailable\n";
+    }
+
+    const char* route_socket = std::getenv("AEGIS_NATIVE_ROUTE_INPUT_SOCKET");
+    const char* inventory_db = std::getenv("AEGIS_NATIVE_INVENTORY_DATABASE");
+    const char* directory_pin = std::getenv("AEGIS_NATIVE_DIRECTORY_PIN");
+    const char* health_db = std::getenv("AEGIS_NATIVE_HEALTH_DATABASE");
+    const char* health_policy = std::getenv("AEGIS_NATIVE_HEALTH_STORAGE_POLICY");
+    if (route_socket || inventory_db || directory_pin || health_db || health_policy) {
+        if (::geteuid() != 10001 || !route_socket || !inventory_db || !directory_pin || !health_db || !health_policy) {
+            std::cerr << "Native route inputs require UID 10001 and all five explicit input/storage settings\n";
+            return EXIT_FAILURE;
+        }
+        route_inputs = std::make_unique<aegis::controller::NativeRouteInputs>();
+        if (!route_inputs->initialize({inventory_db, directory_pin, health_db, health_policy}, database_path)) {
+            std::cerr << "Native authenticated route-input storage initialization failed\n";
+            return EXIT_FAILURE;
+        }
+        route_input_listener = std::make_unique<aegis::controller::NativeCredentialListener>(
+            [&route_inputs](int fd) { return route_inputs->serve(fd); });
+        if (!route_input_listener->initialize(route_socket)) {
+            std::cerr << "Native private route-input listener initialization failed\n";
+            return EXIT_FAILURE;
+        }
+    }
+
+    const char* session_allocation = std::getenv("AEGIS_NATIVE_SESSION_ALLOCATION");
+    if (session_allocation != nullptr) {
+        if (std::string_view{session_allocation} != "1" || !enrollment_runtime || !route_inputs ||
+            policy_path == nullptr || policy_path[0] != '/') {
+            std::cerr << "Native session allocation requires explicit enrollment, route inputs and Policy socket\n";
+            return EXIT_FAILURE;
+        }
+        enrollment_runtime->set_allocator([&](const auto& pending)
+                -> std::optional<aegis::control::ControllerCircuitLifecycle::NativeAllocation> {
+            using namespace aegis::control;
+            if (!enrollment_runtime->current() || !route_inputs->current() ||
+                pending.receipt.expires_at <= native_credential_time()) return std::nullopt;
+            const auto direction = pending.receipt.direction == ExtensionGrantDirection::outbound
+                ? CircuitDirection::forward : CircuitDirection::return_path;
+            auto allocation = circuit_lifecycle.native_allocation(pending.receipt.session_id, direction);
+            if (!allocation) {
+                std::uint64_t id{};
+                if (RAND_bytes(reinterpret_cast<unsigned char*>(&id), sizeof(id)) != 1 || id == 0 ||
+                    !circuit_lifecycle.allocate_native_initial(pending.receipt.session_id, direction, id,
+                        route_inputs->evaluation(), policy_client, pending.receipt.hop_count)) return std::nullopt;
+                allocation = circuit_lifecycle.native_allocation(pending.receipt.session_id, direction);
+            }
+            if (!allocation || allocation->hop_circuit_ids.size() != pending.receipt.hop_count ||
+                allocation->selection.inventory_generation != route_inputs->evaluation().inventory_generation() ||
+                !policy_client.approve(allocation->selection.route.relay_ids) ||
+                !enrollment_runtime->current() || !route_inputs->current() ||
+                !route_inputs->evaluation().evaluate(allocation->selection.route,
+                    std::chrono::steady_clock::now(), std::chrono::seconds(30)).approved() ||
+                pending.receipt.expires_at <= native_credential_time()) return std::nullopt;
+            return allocation;
+        });
+        std::cout << "Native session route allocation: enabled; credential issuance unavailable\n";
+    }
+
     std::cout
         << aegis::common::project_name
         << " "
@@ -198,7 +316,19 @@ int main()
 
         for (int second = 0; second < 10 && running != 0;
              ++second) {
-            ::sleep(1);
+            if (route_input_listener && !route_input_listener->poll_once(100)) {
+                std::cerr << "Native route-input event-loop failure\n";
+                return EXIT_FAILURE;
+            }
+            if (credential_listener) {
+                if (!credential_listener->poll_once(enrollment_listener ? 100 : 1000) ||
+                    (enrollment_listener && !enrollment_listener->poll_once(100))) {
+                    std::cerr << "Native credential listener event-loop failure\n";
+                    return EXIT_FAILURE;
+                }
+            } else if (!route_input_listener) {
+                ::sleep(1);
+            }
         }
     }
 

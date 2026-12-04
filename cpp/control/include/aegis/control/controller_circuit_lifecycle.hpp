@@ -664,6 +664,39 @@ public:
     }
 
     // 13W: enforce route authorization before initial activation.
+    // Remove only an unallocated pending enrollment. Allocated/active route
+    // state and replay tombstones are never discarded through this operation.
+    [[nodiscard]] bool discard_unallocated_pending(
+        const std::string& session_id, CircuitDirection direction)
+    {
+        const Key key{session_id, direction};
+        const auto found = circuits_.find(key);
+        if (found == circuits_.end() ||
+            found->second.state() != CircuitSecurityState::pending ||
+            native_allocations_.contains(key) || routes_.contains(key) || staged_routes_.contains(key))
+            return false;
+        circuits_.erase(found);
+        return true;
+    }
+
+    // Expired enrollment may release an allocation that has never activated.
+    // Circuit IDs remain reserved so later enrollments cannot reuse them.
+    [[nodiscard]] bool retire_unactivated_native_allocation(
+        const std::string& session_id, CircuitDirection direction)
+    {
+        const Key key{session_id, direction};
+        const auto circuit = circuits_.find(key);
+        const auto allocation = native_allocations_.find(key);
+        const auto route = routes_.find(key);
+        if (circuit == circuits_.end() || allocation == native_allocations_.end() ||
+            route == routes_.end() || circuit->second.state() != CircuitSecurityState::pending ||
+            staged_routes_.contains(key) || route->second != allocation->second.selection.route.relay_ids)
+            return false;
+        native_allocations_.erase(allocation); routes_.erase(route); circuits_.erase(circuit);
+        return true;
+    }
+
+    // 13W: enforce route authorization before initial activation.
     // 13Y_POLICY_ENFORCED
     [[nodiscard]] CircuitTransitionResult activate_initial(
         const std::string& session_id,

@@ -120,7 +120,7 @@ int main(int argc, char** argv)
     const auto server_uid = mode == "wrong-server-uid"
         ? static_cast<uid_t>(::geteuid() + 1) : ::geteuid();
     NativeCredentialSet received{};
-    const bool accepted = request_native_credentials(
+    const bool accepted = request_selected_native_credentials(
         connection.value, server_uid, session, trusted, terminal,
         mode == "wrong-key" ? wrong_ed.private_key : identity_ed.private_key,
         mode == "wrong-key" ? wrong_pq.private_key : identity_pq.private_key,

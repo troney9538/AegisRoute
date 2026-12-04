@@ -3,6 +3,7 @@
 #include "native_credential_admission.hpp"
 #include <aegis/control/native_credential_ipc.hpp>
 #include <aegis/control/native_controller_sessions.hpp>
+#include <aegis/control/native_selected_credentials.hpp>
 
 #include <filesystem>
 #include <iostream>
@@ -233,8 +234,8 @@ void exercise_ipc(
                 return factory(worker_keys, nonce, output);
             });
         check(enrolled, "Controller registers independently authorized session");
-        const bool delivered = enrolled && sessions.serve_connected(
-            accepted.value, session.session_id, session.direction);
+        const bool delivered = enrolled && serve_selected_native_credentials(
+            accepted.value, sessions);
 
         int status{};
         pid_t waited{};

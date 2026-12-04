@@ -1,5 +1,18 @@
 # AegisRoute Control Plane Controller executable.
 
+# Explicit provisioning utility; not invoked by Controller/client runtime.
+add_executable(aegis-native-client-identity tools/native_client_identity.cpp)
+target_compile_features(aegis-native-client-identity PRIVATE cxx_std_23)
+target_compile_options(aegis-native-client-identity PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(aegis-native-client-identity PRIVATE AegisRoute::Crypto)
+
+add_executable(aegis-native-client-enroll tools/native_client_enroll.cpp)
+target_compile_features(aegis-native-client-enroll PRIVATE cxx_std_23)
+target_compile_options(aegis-native-client-enroll PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(aegis-native-client-enroll PRIVATE "${PROJECT_SOURCE_DIR}/cpp/trust/include")
+target_link_libraries(aegis-native-client-enroll PRIVATE
+    AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol)
+
 add_executable(
     aegis-controller
     src/main.cpp
@@ -36,6 +49,21 @@ target_include_directories(aegis-controller PRIVATE
 target_link_libraries(aegis-controller PRIVATE AegisRoute::Protocol)
 
 if(BUILD_TESTING)
+    add_executable(aegis-native-route-input-fixture tests/native_route_input_fixture.cpp)
+    target_compile_features(aegis-native-route-input-fixture PRIVATE cxx_std_23)
+    target_compile_options(aegis-native-route-input-fixture PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_include_directories(aegis-native-route-input-fixture PRIVATE "${PROJECT_SOURCE_DIR}/cpp/trust/include")
+    target_link_libraries(aegis-native-route-input-fixture PRIVATE
+        AegisRoute::Control AegisRoute::Persistence AegisRoute::Crypto)
+
+    add_executable(aegis-native-pending-session-test tests/native_pending_session_test.cpp)
+    target_compile_features(aegis-native-pending-session-test PRIVATE cxx_std_23)
+    target_compile_options(aegis-native-pending-session-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_include_directories(aegis-native-pending-session-test PRIVATE "${PROJECT_SOURCE_DIR}/cpp/trust/include")
+    target_link_libraries(aegis-native-pending-session-test PRIVATE
+        AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol)
+    add_test(NAME aegis-native-pending-session-test COMMAND aegis-native-pending-session-test)
+
     add_executable(aegis-native-session-dispatch-test
         tests/native_session_dispatch_test.cpp
     )

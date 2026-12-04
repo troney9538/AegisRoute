@@ -39,7 +39,7 @@ void check(bool condition, const std::string& description)
 }
 
 void exercise_owned_credentials(
-    const ControllerCircuitLifecycle& controller,
+    ControllerCircuitLifecycle& controller,
     const RouteEvaluationService& evaluation,
     const ControllerPolicyClient& policy,
     const std::string& session,
@@ -54,6 +54,9 @@ void exercise_owned_credentials(
     check(allocation.has_value(), "Credential assembly uses retained allocation");
     if (!allocation)
         return;
+
+    check(!controller.discard_unallocated_pending(session, direction),
+          "Pending enrollment cleanup cannot erase an owned allocation");
 
     const auto& route = allocation->selection.route.relay_ids;
     std::vector<NativeRelayTrustContext> trust{};
@@ -1227,6 +1230,28 @@ int main()
                     "Terminal relay cannot extend route");
             }
         }
+    }
+
+    if (ready) {
+        const ControllerPolicyClient cleanup_policy{socket_path};
+        const auto expired = controller.native_allocation("session-one", forward);
+        check(expired.has_value(), "Cleanup fixture retains its unactivated allocation");
+        check(controller.retire_unactivated_native_allocation("session-one", forward),
+              "Expired enrollment releases only its unactivated allocation");
+        check(controller.find("session-one", forward) == nullptr &&
+              !controller.native_allocation("session-one", forward),
+              "Released allocation has no remaining session route");
+        check(controller.native_allocation("session-one", returning).has_value(),
+              "Allocation cleanup preserves the opposite direction");
+        check(controller.create("after-expiry", forward), "New session may enroll after cleanup");
+        if (expired) {
+            check(!controller.allocate_native_initial("after-expiry", forward, expired->hop_id(0),
+                      evaluation, cleanup_policy, 3), "Expired hop circuit ID remains reserved");
+        }
+        check(controller.activate_initial("session-one", returning, cleanup_policy, true, true) ==
+                  CircuitTransitionResult::applied, "Cleanup guard fixture activates its retained route");
+        check(!controller.retire_unactivated_native_allocation("session-one", returning),
+              "Enrollment cleanup cannot erase an activated allocation");
     }
 
     ::kill(child, SIGTERM);
