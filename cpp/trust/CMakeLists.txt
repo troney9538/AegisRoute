@@ -1,4 +1,10 @@
 # AegisRoute Control Plane Trust executable.
+find_package(Threads REQUIRED)
+add_executable(aegis-native-trust-publish tools/native_trust_publish.cpp)
+target_compile_features(aegis-native-trust-publish PRIVATE cxx_std_23)
+target_compile_options(aegis-native-trust-publish PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(aegis-native-trust-publish PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(aegis-native-trust-publish PRIVATE AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol AegisRoute::Persistence Threads::Threads)
 
 add_executable(
     aegis-trust
@@ -37,6 +43,10 @@ target_compile_options(
 )
 
 if(BUILD_TESTING)
+    add_executable(aegis-native-authorization-read-probe tests/native_authorization_read_probe.cpp)
+    target_compile_features(aegis-native-authorization-read-probe PRIVATE cxx_std_23)
+    target_compile_options(aegis-native-authorization-read-probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(aegis-native-authorization-read-probe PRIVATE AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol AegisRoute::Persistence Threads::Threads)
     add_executable(
         aegis-trust-unix-peer-credentials-v1-test
         tests/unix_peer_credentials_v1_test.cpp

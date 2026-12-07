@@ -3,6 +3,8 @@
 #include "native_credential_listener.hpp"
 #include "native_session_enrollment_runtime.hpp"
 #include "native_route_inputs.hpp"
+#include "native_credential_issuer.hpp"
+#include "native_remote_runtime.hpp"
 #include <aegis/common/version.hpp>
 #include <aegis/control/service_identity.hpp>
 #include <aegis/persistence/managed_sqlite_connection.hpp>
@@ -150,7 +152,7 @@ int main()
             std::cerr << "Native credential listener initialization failed\n";
             return EXIT_FAILURE;
         }
-        std::cout << "Native credential listener: bound; enrolled sessions=0; issuance unavailable\n";
+        std::cout << "Native credential listener: bound; requires authorized enrolled session\n";
     }
 
     const char* enrollment_socket = std::getenv("AEGIS_NATIVE_ENROLLMENT_SOCKET");
@@ -172,7 +174,7 @@ int main()
             std::cerr << "Native session enrollment listener initialization failed\n";
             return EXIT_FAILURE;
         }
-        std::cout << "Native session enrollment: enabled; route allocation and credential issuance unavailable\n";
+        std::cout << "Native session enrollment: enabled; allocation and issuance require explicit configuration\n";
     }
 
     const char* route_socket = std::getenv("AEGIS_NATIVE_ROUTE_INPUT_SOCKET");
@@ -198,14 +200,41 @@ int main()
         }
     }
 
+    const char* remote_setting=std::getenv("AEGIS_NATIVE_REMOTE_CONTROL");
+    if(remote_setting && std::string_view{remote_setting}!="1"){
+        std::cerr<<"AEGIS_NATIVE_REMOTE_CONTROL must be explicit 1 when configured\n";return EXIT_FAILURE;
+    }
+    const bool remote_requested=remote_setting!=nullptr;
     const char* session_allocation = std::getenv("AEGIS_NATIVE_SESSION_ALLOCATION");
+    std::unique_ptr<aegis::controller::NativeCredentialIssuer> credential_issuer;
+    const char* issuer_configuration=std::getenv("AEGIS_NATIVE_ISSUER_CONFIG");
+    const char* trust_authority_pin=std::getenv("AEGIS_NATIVE_TRUST_AUTHORITY_PIN");
+    const char* trust_snapshots=std::getenv("AEGIS_NATIVE_TRUST_DIRECTORY");
+    const char* trust_replay=std::getenv("AEGIS_NATIVE_TRUST_REPLAY_DATABASE");
+    if(issuer_configuration || trust_authority_pin || trust_snapshots || trust_replay) {
+        if(!issuer_configuration || !trust_authority_pin || !trust_snapshots || !trust_replay ||
+            !session_allocation || std::string_view{session_allocation}!="1" || (!enrollment_runtime && !remote_requested) || !route_inputs) {
+            std::cerr<<"Native credential issuer requires allocation and all four explicit Trust/key settings\n";
+            return EXIT_FAILURE;
+        }
+        credential_issuer=std::make_unique<aegis::controller::NativeCredentialIssuer>(
+            circuit_lifecycle,*route_inputs,policy_client,native_sessions,[&](const auto& owner){
+                if(owner.authorized_uid==static_cast<uid_t>(-1))return remote_requested && aegis::controller::remote_owner_current(owner);
+                return enrollment_runtime && enrollment_runtime->owner_current(owner);
+            });
+        if(!credential_issuer->initialize(issuer_configuration,trust_authority_pin,trust_snapshots,trust_replay)) {
+            std::cerr<<"Native credential issuer key/Trust replay initialization failed\n";
+            return EXIT_FAILURE;
+        }
+        std::cout<<"Native credential issuer: explicitly enabled; requires current signed relay Trust\n";
+    }
     if (session_allocation != nullptr) {
-        if (std::string_view{session_allocation} != "1" || !enrollment_runtime || !route_inputs ||
+        if (std::string_view{session_allocation} != "1" || (!enrollment_runtime && !remote_requested) || !route_inputs ||
             policy_path == nullptr || policy_path[0] != '/') {
             std::cerr << "Native session allocation requires explicit enrollment, route inputs and Policy socket\n";
             return EXIT_FAILURE;
         }
-        enrollment_runtime->set_allocator([&](const auto& pending)
+        if(enrollment_runtime)enrollment_runtime->set_allocator([&](const auto& pending)
                 -> std::optional<aegis::control::ControllerCircuitLifecycle::NativeAllocation> {
             using namespace aegis::control;
             if (!enrollment_runtime->current() || !route_inputs->current() ||
@@ -227,9 +256,18 @@ int main()
                 !route_inputs->evaluation().evaluate(allocation->selection.route,
                     std::chrono::steady_clock::now(), std::chrono::seconds(30)).approved() ||
                 pending.receipt.expires_at <= native_credential_time()) return std::nullopt;
+            if(credential_issuer && !credential_issuer->enroll(pending.owner,pending.receipt.expires_at))
+                std::cout<<"Native allocation retained; credential authorization unavailable\n";
             return allocation;
         });
-        std::cout << "Native session route allocation: enabled; credential issuance unavailable\n";
+        std::cout << "Native session route allocation: enabled\n";
+    }
+    std::unique_ptr<aegis::controller::NativeRemoteRuntime> remote_runtime;
+    if(remote_requested){
+        if(!credential_issuer || !route_inputs){std::cerr<<"Remote control requires initialized issuer and route inputs\n";return EXIT_FAILURE;}
+        remote_runtime=std::make_unique<aegis::controller::NativeRemoteRuntime>(circuit_lifecycle,*route_inputs,policy_client,*credential_issuer);
+        if(!remote_runtime->initialize()){std::cerr<<"Remote control lab listener initialization failed\n";return EXIT_FAILURE;}
+        std::cout<<"Native encrypted remote control: enabled on lab port 17203; no VPN data plane activation\n";
     }
 
     std::cout
@@ -316,6 +354,7 @@ int main()
 
         for (int second = 0; second < 10 && running != 0;
              ++second) {
+            if(remote_runtime && !remote_runtime->poll_once()){std::cerr<<"Remote control event-loop failure\n";return EXIT_FAILURE;}
             if (route_input_listener && !route_input_listener->poll_once(100)) {
                 std::cerr << "Native route-input event-loop failure\n";
                 return EXIT_FAILURE;

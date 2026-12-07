@@ -479,18 +479,20 @@ bool forward_cell(
         reinterpret_cast<const sockaddr*>(
             &endpoint.address);
 
+    int connection_error = 0;
     if (!aegis::relay::connect_with_timeout(
             forward_fd,
             destination,
             endpoint.length,
-            3000)) {
+            3000, &connection_error)) {
 
         std::cerr
             << "Forwarding failed: cannot connect to "
             << config.next_hop_address
             << ':'
             << config.next_hop_port
-            << " (connection failed or timed out)"
+            << " errno=" << connection_error
+            << " (" << std::strerror(connection_error) << ")"
             << '\n';
 
         ::close(forward_fd);
@@ -2868,6 +2870,12 @@ int main(int argc, char* argv[])
         return EXIT_FAILURE;
     }
 
+    if(!native_runtime.enabled() && (std::getenv("AEGIS_NATIVE_LISTENER_POLICY") ||
+        std::getenv("AEGIS_NATIVE_TRANSPORT_TABLE"))){
+        std::cerr<<"Native listener/transport policy requires native mode\n";
+        return EXIT_FAILURE;
+    }
+
     if (!configure_extension_grant_fixture(config)) {
         std::cerr << "Invalid extension grant fixture configuration\n";
         return EXIT_FAILURE;
@@ -2941,7 +2949,8 @@ int main(int argc, char* argv[])
 
     // Do not allow native mode to fall through into
     // legacy fixed-route forwarding.
-    if (native_runtime.enabled()) {
+    if (native_runtime.enabled() &&
+        !aegis::relay::native_listener_policy(config.relay_id, probe_instance_id)) {
         std::cerr
             << "Native storage initialized; "
             << "authenticated circuit dispatch not yet enabled\n";
@@ -3143,6 +3152,12 @@ int main(int argc, char* argv[])
             continue;
         }
 
+        if(native_runtime.enabled() &&
+            !aegis::relay::native_listener_policy(config.relay_id, probe_instance_id)){
+            ::close(connection_fd);
+            std::cerr<<"Native listener policy withdrawn; terminating relay\n";
+            return EXIT_FAILURE;
+        }
         const bool success =
             process_connection(
                 connection_fd,

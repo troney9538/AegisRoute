@@ -1,5 +1,7 @@
 #pragma once
 
+#include "native_transport_routes.hpp"
+
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -17,13 +19,17 @@ inline bool connect_with_timeout(
     const int socket_fd,
     const sockaddr* destination,
     const socklen_t destination_length,
-    const int timeout_ms)
+    const int timeout_ms,
+    int* connection_error = nullptr)
 {
-    if (socket_fd < 0 ||
-        destination == nullptr ||
-        timeout_ms <= 0) {
+    const auto fail = [&](int error) {
+        if (connection_error != nullptr) *connection_error = error;
+        errno = error;
         return false;
-    }
+    };
+    if (connection_error != nullptr) *connection_error = 0;
+    if (socket_fd < 0) return fail(EBADF);
+    if (destination == nullptr || timeout_ms <= 0) return fail(EINVAL);
 
     if ((destination->sa_family == AF_INET &&
          destination_length != sizeof(sockaddr_in)) ||
@@ -31,24 +37,29 @@ inline bool connect_with_timeout(
          destination_length != sizeof(sockaddr_in6)) ||
         (destination->sa_family != AF_INET &&
          destination->sa_family != AF_INET6)) {
-        return false;
+        return fail(EINVAL);
     }
+
+    TcpEndpoint selected;
+    if(!native_transport_destination(destination,destination_length,selected))return fail(EACCES);
+    destination = reinterpret_cast<const sockaddr*>(&selected.address);
 
     const int original_flags =
         ::fcntl(socket_fd, F_GETFL, 0);
 
     if (original_flags < 0) {
-        return false;
+        return fail(errno);
     }
 
     if (::fcntl(
             socket_fd,
             F_SETFL,
             original_flags | O_NONBLOCK) < 0) {
-        return false;
+        return fail(errno);
     }
 
     bool connected = false;
+    int failure = ETIMEDOUT;
 
     const int result =
         ::connect(
@@ -71,6 +82,7 @@ inline bool connect_with_timeout(
                 deadline - Clock::now();
 
             if (remaining <= Clock::duration::zero()) {
+                failure = ETIMEDOUT;
                 break;
             }
 
@@ -95,6 +107,7 @@ inline bool connect_with_timeout(
                     poll_timeout);
 
             if (poll_result < 0) {
+                failure = errno;
                 if (errno == EINTR) {
                     continue;
                 }
@@ -103,6 +116,7 @@ inline bool connect_with_timeout(
             }
 
             if (poll_result == 0) {
+                failure = ETIMEDOUT;
                 break;
             }
 
@@ -110,57 +124,63 @@ inline bool connect_with_timeout(
             socklen_t error_length =
                 sizeof(socket_error);
 
-            if (::getsockopt(
-                    socket_fd,
-                    SOL_SOCKET,
-                    SO_ERROR,
-                    &socket_error,
-                    &error_length) == 0 &&
-                error_length == sizeof(socket_error) &&
-                socket_error == 0 &&
-                (descriptor.revents & POLLOUT) != 0) {
-
+            if (::getsockopt(socket_fd, SOL_SOCKET, SO_ERROR,
+                    &socket_error, &error_length) != 0) {
+                failure = errno;
+            } else if (error_length != sizeof(socket_error)) {
+                failure = EIO;
+            } else if (socket_error != 0) {
+                failure = socket_error;
+            } else if ((descriptor.revents & POLLOUT) != 0) {
                 connected = true;
+            } else {
+                failure = ECONNABORTED;
             }
 
             break;
         }
     }
 
+    else if (result < 0) {
+        failure = errno;
+    }
+
     if (::fcntl(
             socket_fd,
             F_SETFL,
             original_flags) < 0) {
-        return false;
+        return fail(errno);
     }
 
-    return connected;
+    return connected ? true : fail(failure);
 }
 
 [[nodiscard]]
 inline bool connect_with_timeout(
     const int socket_fd,
     const sockaddr_in& destination,
-    const int timeout_ms)
+    const int timeout_ms,
+    int* connection_error = nullptr)
 {
     return connect_with_timeout(
         socket_fd,
         reinterpret_cast<const sockaddr*>(&destination),
         sizeof(destination),
-        timeout_ms);
+        timeout_ms, connection_error);
 }
 
 [[nodiscard]]
 inline bool connect_with_timeout(
     const int socket_fd,
     const sockaddr_in6& destination,
-    const int timeout_ms)
+    const int timeout_ms,
+    int* connection_error = nullptr)
 {
     return connect_with_timeout(
         socket_fd,
         reinterpret_cast<const sockaddr*>(&destination),
         sizeof(destination),
-        timeout_ms);
+        timeout_ms, connection_error);
 }
 
 } // namespace aegis::relay

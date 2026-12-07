@@ -21,12 +21,14 @@ public:
         std::string relay_id,
         std::string instance_id,
         std::uint64_t generation,
-        std::filesystem::path destination)
+        std::filesystem::path destination,
+        bool public_records = false)
         : authority_(authority),
           relay_id_(std::move(relay_id)),
           instance_id_(std::move(instance_id)),
           generation_(generation),
-          destination_(std::move(destination))
+          destination_(std::move(destination)),
+          public_records_(public_records)
     {}
 
     [[nodiscard]] bool publish(
@@ -126,6 +128,9 @@ public:
             offset += static_cast<std::size_t>(count);
         }
 
+        if (ok && ::fchmod(fd, public_records_ ? 0644 : 0600) != 0)
+            ok = false;
+
         if (ok && ::fsync(fd) != 0)
             ok = false;
 
@@ -169,6 +174,7 @@ private:
     const std::string instance_id_;
     const std::uint64_t generation_;
     const std::filesystem::path destination_;
+    const bool public_records_;
 
     std::uint64_t published_sequence_{};
     bool quarantined_{false};

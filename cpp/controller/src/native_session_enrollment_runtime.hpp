@@ -29,6 +29,10 @@ public:
         return pin_ && now && now->uid == pin_->uid && now->initiator_id == pin_->initiator_id &&
             control::same_native_credential_keys(now->keys, pin_->keys);
     }
+    [[nodiscard]] bool owner_current(const control::NativeCredentialIpcSession& owner) const{
+        return current() && pin_ && owner.authorized_uid==pin_->uid && owner.initiator_id==pin_->initiator_id &&
+            control::same_native_credential_keys(owner.initiator_keys,pin_->keys);
+    }
     [[nodiscard]] bool serve(int fd) {
         using namespace control;
         using namespace credential_ipc_detail;
@@ -77,7 +81,7 @@ public:
             }
             const auto allocated = allocate_ ? allocate_(value) : std::nullopt;
             std::vector<std::uint8_t> wire{'A','G','S','E',1,
-                static_cast<std::uint8_t>(allocated ? 2 : 1),static_cast<std::uint8_t>(direction),request[1]};
+                static_cast<std::uint8_t>(allocated ? 3 : 1),static_cast<std::uint8_t>(direction),request[1]};
             for (int shift = 56; shift >= 0; shift -= 8)
                 wire.push_back(static_cast<std::uint8_t>(value.receipt.expires_at >> shift));
             wire.push_back(static_cast<std::uint8_t>(value.receipt.session_id.size()));
@@ -89,6 +93,10 @@ public:
                 };
                 append(allocated->selection.inventory_generation);
                 for (auto id : allocated->hop_circuit_ids) append(id);
+                for(const auto& relay:allocated->selection.route.relay_ids) {
+                    wire.push_back(static_cast<std::uint8_t>(relay.size()));
+                    wire.insert(wire.end(),relay.begin(),relay.end());
+                }
             }
             if (!current() || !send_frame(fd, 13, wire, deadline)) {
                 if (created) {

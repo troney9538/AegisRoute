@@ -6,6 +6,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <memory>
+#include <limits>
 
 namespace aegis::relay {
 
@@ -67,6 +68,16 @@ public:
             inventory_generation == 0)
             return false;
 
+        std::optional<uid_t> publisher_uid;
+        if (const char* configured_publisher=std::getenv("AEGIS_NATIVE_TRUST_PUBLISHER_UID")) {
+            const std::string_view publisher_text{configured_publisher};
+            std::uint64_t value{};
+            const auto publisher=std::from_chars(publisher_text.data(),publisher_text.data()+publisher_text.size(),value);
+            if (publisher.ec!=std::errc{} || publisher.ptr!=publisher_text.data()+publisher_text.size() ||
+                value==0 || value>=std::numeric_limits<uid_t>::max()) return false;
+            publisher_uid=static_cast<uid_t>(value);
+        }
+
         crypto::HybridPublicKeys authority{};
 
         if (!load_authority(pin, authority))
@@ -107,7 +118,8 @@ public:
                 std::string(instance_id),
                 inventory_generation,
                 snapshot,
-                *replay_);
+                *replay_,
+                publisher_uid);
 
         const auto seconds =
             std::chrono::duration_cast<

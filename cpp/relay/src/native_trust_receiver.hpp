@@ -24,14 +24,16 @@ public:
         std::string instance_id,
         std::uint64_t generation,
         std::filesystem::path snapshot_path,
-        NativeTrustReplay& replay)
+        NativeTrustReplay& replay,
+        std::optional<uid_t> publisher_uid = std::nullopt)
         : authority_(authority),
           relay_id_(std::move(relay_id)),
           instance_id_(std::move(instance_id)),
           generation_(generation),
           snapshot_path_(std::move(snapshot_path)),
           resolver_(authority),
-          replay_(replay)
+          replay_(replay),
+          publisher_uid_(publisher_uid)
     {}
 
     NativeTrustReceiver(const NativeTrustReceiver&) = delete;
@@ -221,7 +223,8 @@ private:
                 before.st_size) >
                 control::max_native_trust_wire_size ||
             (before.st_uid != 0 &&
-             before.st_uid != ::geteuid()) ||
+             before.st_uid != ::geteuid() &&
+             (!publisher_uid_ || before.st_uid != *publisher_uid_)) ||
             (before.st_mode &
                 (S_IWGRP | S_IWOTH)) != 0) {
             return false;
@@ -284,6 +287,7 @@ private:
 
     control::NativeTrustResolver resolver_;
     NativeTrustReplay& replay_;
+    const std::optional<uid_t> publisher_uid_;
 
     std::uint64_t installed_sequence_{};
     std::vector<std::uint8_t> installed_wire_{};

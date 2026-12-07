@@ -11,6 +11,7 @@ struct NativePendingSessionReceipt {
     bool route_allocated{false};
     std::uint64_t inventory_generation{};
     std::vector<std::uint64_t> hop_circuit_ids{};
+    std::vector<std::string> relay_ids{};
 };
 
 [[nodiscard]] inline std::vector<std::uint8_t> native_enrollment_proof_body(
@@ -55,24 +56,25 @@ struct NativePendingSessionReceipt {
         request.insert(request.end(), proof.ml_dsa_65.begin(), proof.ml_dsa_65.end());
         std::vector<std::uint8_t> receipt;
         if (!send_frame(fd, 12, request, deadline) || ::shutdown(fd, SHUT_WR) != 0 ||
-            !read_frame(fd, 13, 256, deadline, receipt) || !require_eof(fd, deadline) ||
+            !read_frame(fd, 13, 512, deadline, receipt) || !require_eof(fd, deadline) ||
             receipt.size() < 18) return false;
         const std::array<std::uint8_t, 8> prefix{'A','G','S','E',1,1,
             static_cast<std::uint8_t>(direction),hops};
         auto expected = prefix;
-        if (receipt[5] != 1 && receipt[5] != 2) return false;
+        if (receipt[5] != 1 && receipt[5] != 3) return false;
         expected[5] = receipt[5];
         if (!std::equal(expected.begin(), expected.end(), receipt.begin())) return false;
         std::uint64_t expiry{};
         for (unsigned i = 8; i < 16; ++i) expiry = (expiry << 8) | receipt[i];
         const std::size_t length = receipt[16];
-        const std::size_t extra = receipt[5] == 2 ? 8 + 8 * hops : 0;
-        if (length == 0 || receipt.size() != 17 + length + extra || expiry <= native_credential_time()) return false;
+        const std::size_t extra = receipt[5] == 3 ? 8 + 8 * hops : 0;
+        if (length == 0 || receipt.size() < 17 + length + extra ||
+            (receipt[5]==1 && receipt.size()!=17+length) || expiry <= native_credential_time()) return false;
         NativePendingSessionReceipt value;
         value.session_id.assign(receipt.begin() + 17, receipt.begin() + 17 + length);
         if (!native_credential_identifier(value.session_id)) return false;
         value.direction = direction; value.hop_count = hops; value.expires_at = expiry;
-        if (receipt[5] == 2) {
+        if (receipt[5] == 3) {
             std::size_t offset = 17 + length;
             const auto take = [&]() {
                 std::uint64_t number{};
@@ -87,6 +89,13 @@ struct NativePendingSessionReceipt {
                 if (id == 0 || !seen.insert(id).second) return false;
                 value.hop_circuit_ids.push_back(id);
             }
+            for(unsigned i=0;i<hops;++i) {
+                if(offset>=receipt.size())return false;
+                const auto size=receipt[offset++];
+                if(size==0 || size>31 || receipt.size()-offset<size)return false;
+                value.relay_ids.emplace_back(receipt.begin()+offset,receipt.begin()+offset+size);offset+=size;
+            }
+            if(offset!=receipt.size() || !valid_controller_route(value.relay_ids))return false;
         }
         output = std::move(value); return true;
     } catch (...) { return false; }

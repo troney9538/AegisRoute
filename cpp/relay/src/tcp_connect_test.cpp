@@ -72,10 +72,12 @@ int main()
 
     require(client >= 0, "client socket created");
 
+    int connection_error = -1;
     require(
         aegis::relay::connect_with_timeout(
-            client, address, 1000),
+            client, address, 1000, &connection_error),
         "localhost connection succeeds");
+    require(connection_error == 0, "successful connection clears error output");
 
     const int flags = ::fcntl(client, F_GETFL, 0);
 
@@ -107,8 +109,9 @@ int main()
         !aegis::relay::connect_with_timeout(
             refused_socket,
             loopback_address(closed_port),
-            1000),
+            1000, &connection_error),
         "closed localhost port is rejected");
+    require(connection_error == ECONNREFUSED, "asynchronous refusal preserves SO_ERROR");
 
     const int invalid_socket =
         ::socket(AF_INET, SOCK_STREAM, 0);
@@ -121,8 +124,9 @@ int main()
         !aegis::relay::connect_with_timeout(
             invalid_socket,
             loopback_address(closed_port),
-            0),
+            0, &connection_error),
         "zero timeout is rejected");
+    require(connection_error == EINVAL, "invalid timeout reports EINVAL");
 
     ::close(invalid_socket);
 
@@ -130,8 +134,9 @@ int main()
         !aegis::relay::connect_with_timeout(
             -1,
             loopback_address(closed_port),
-            1000),
+            1000, &connection_error),
         "invalid socket descriptor is rejected");
+    require(connection_error == EBADF, "invalid descriptor reports EBADF");
 
     const int second_listener =
         ::socket(AF_INET, SOCK_STREAM, 0);

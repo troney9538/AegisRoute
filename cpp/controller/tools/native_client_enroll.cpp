@@ -69,6 +69,9 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < receipt.hop_circuit_ids.size(); ++i)
                 std::cout << (i ? "," : "") << receipt.hop_circuit_ids[i];
             std::cout << '\n';
+            std::cout << "RELAY_IDS=";
+            for(std::size_t i=0;i<receipt.relay_ids.size();++i)std::cout<<(i?",":"")<<receipt.relay_ids[i];
+            std::cout<<'\n';
         }
         return 0;
     } catch (const std::exception& e) {

@@ -2,6 +2,12 @@ find_package(SQLite3 REQUIRED)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/tests/native_process.cmake")
 
+add_executable(aegis-native-relay-runtime-check tools/native_runtime_check.cpp)
+target_compile_features(aegis-native-relay-runtime-check PRIVATE cxx_std_23)
+target_compile_options(aegis-native-relay-runtime-check PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(aegis-native-relay-runtime-check PRIVATE "${PROJECT_SOURCE_DIR}/cpp/trust/include")
+target_link_libraries(aegis-native-relay-runtime-check PRIVATE AegisRoute::Control AegisRoute::Common AegisRoute::Protocol AegisRoute::Crypto AegisRoute::Persistence)
+
 add_executable(
     aegis-relay
     src/main.cpp
@@ -250,3 +256,8 @@ if(BUILD_TESTING)
         COMMAND aegis-native-terminal-session-test
     )
 endif()
+
+# Service-account transport diagnostics used during native deployment.
+add_executable(aegis-native-network-probe tools/native_network_probe.cpp)
+target_compile_features(aegis-native-network-probe PRIVATE cxx_std_23)
+target_compile_options(aegis-native-network-probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
