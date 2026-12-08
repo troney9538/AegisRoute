@@ -28,10 +28,13 @@ public:
         std::chrono::steady_clock::time_point now,
         std::chrono::milliseconds maximum_age,
         std::size_t hop_count,
-        const std::vector<RouteCandidate>& active_routes
+        const std::vector<RouteCandidate>& active_routes,
+        RouteOperatingMode mode = RouteOperatingMode::normal
     ) const
     {
-        if (hop_count < 3 || hop_count > 4 ||
+        if ((mode != RouteOperatingMode::normal &&
+             mode != RouteOperatingMode::emergency) ||
+            hop_count < 3 || hop_count > 4 ||
             maximum_age.count() <= 0 ||
             evaluation.inventory_generation() == 0) {
             return std::nullopt;
@@ -53,8 +56,9 @@ public:
                 continue;
             }
 
-            if (relay.domain == RelayDomain::E ||
-                relay.domain == RelayDomain::F) {
+            if (mode == RouteOperatingMode::normal &&
+                (relay.domain == RelayDomain::E ||
+                 relay.domain == RelayDomain::F)) {
                 continue;
             }
 
@@ -88,7 +92,7 @@ public:
                         candidate,
                         now,
                         maximum_age,
-                        RouteOperatingMode::normal
+                        mode
                     ).approved()) {
                     return;
                 }
@@ -96,6 +100,7 @@ public:
                 std::uint64_t identical = 0;
                 std::uint64_t overlap = 0;
                 std::uint64_t degraded = 0;
+                std::uint64_t reserve = 0;
 
                 for (const auto& active : active_routes) {
                     if (active.relay_ids ==
@@ -117,6 +122,11 @@ public:
 
                 for (const auto& id :
                      candidate.relay_ids) {
+                    const auto* record = evaluation.directory().find(id);
+                    if (record->domain == RelayDomain::E ||
+                        record->domain == RelayDomain::F) {
+                        ++reserve;
+                    }
                     const auto* observation =
                         evaluation.health().find(id);
 
@@ -128,6 +138,7 @@ public:
                 }
 
                 const Score score{
+                    reserve,
                     degraded,
                     identical,
                     overlap

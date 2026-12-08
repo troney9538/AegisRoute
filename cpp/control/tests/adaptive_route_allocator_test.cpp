@@ -455,6 +455,11 @@ int main()
         "Fresh instance health restores eligibility"
     );
 
+    const auto reserve_not_needed = allocator.select(
+        evaluation, now + 1s, age, 4, {}, RouteOperatingMode::emergency);
+    check(reserve_not_needed && primary_distinct(reserve_not_needed->route, evaluation),
+          "Emergency selection preserves available primary domains");
+
     inventory.generation = 4;
 
     for (auto& relay : inventory.relays) {
@@ -491,6 +496,33 @@ int main()
             InventoryApplyResult::stale_generation,
         "Repeated inventory generation rejected"
     );
+
+    const auto emergency = RouteOperatingMode::emergency;
+    const auto three_reserve = allocator.select(evaluation, now + 1s, age, 3, {}, emergency);
+    check(three_reserve && (contains(three_reserve->route, "E1") != contains(three_reserve->route, "F1")),
+          "Three-hop recovery uses minimum one reserve domain");
+    const auto four_reserve = allocator.select(evaluation, now + 1s, age, 4, {}, emergency);
+    check(four_reserve && contains(four_reserve->route, "E1") && contains(four_reserve->route, "F1"),
+          "Four-hop recovery uses both reserve domains when required");
+    check(evaluation.evaluate(four_reserve->route, now + 1s, age, emergency).approved(),
+          "Reserve route passes emergency policy");
+    check(!evaluation.evaluate(four_reserve->route, now + 1s, age).approved(),
+          "Reserve route remains denied by normal policy");
+    check(!allocator.select(evaluation, now + 31s, age, 4, {}, emergency),
+          "Stale reserve health fails closed");
+    check(!allocator.select(evaluation, now + 1s, age, 4, {}, static_cast<RouteOperatingMode>(99)),
+          "Unknown operating mode fails closed");
+    inventory.generation = 5;
+    for (auto& relay : inventory.relays) {
+        if (relay.domain == RelayDomain::E) relay.state = RelayAdministrativeState::quarantined;
+    }
+    check(evaluation.apply_inventory(inventory, true) == InventoryApplyResult::applied,
+          "Reserve quarantine inventory accepted");
+    check(!allocator.select(evaluation, now + 1s, age, 4, {}, emergency),
+          "Quarantined reserve cannot satisfy four-hop recovery");
+    const auto remaining = allocator.select(evaluation, now + 1s, age, 3, {}, emergency);
+    check(remaining && contains(remaining->route, "F1") && !contains(remaining->route, "E1"),
+          "Remaining eligible reserve supports three-hop recovery");
 
     std::cout
         << "\nChecks passed: " << checks
