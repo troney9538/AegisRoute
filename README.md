@@ -47,7 +47,23 @@ protocol and cryptographic processing. The IPv6 evidence covers the tested
 relay transport. The application evidence covers the named IPv4 SFTP and HTTP
 runs.
 
-## Lab deployment
+## Install the runtime on a new VM
+
+The [runtime installer](deploy/runtime/README.md) builds the AegisRoute
+binaries on a clean Fedora VM from the pinned Generation 3 source and tests
+the build before installation. Run it from Windows PowerShell with the target
+VM's SSH login and one role:
+
+```powershell
+& './deploy/runtime/Install-AegisRouteOnVm.ps1' -Target 'user@VM_ADDRESS' -Role client
+```
+
+Use `server` or `destination` for the other roles. Client and destination
+installs generate a local identity for public-key enrollment. The runtime
+guide covers the isolated network, enrollment, and signed configuration
+needed before protected traffic can run.
+
+## Dashboard installation on prepared lab VMs
 
 These Windows PowerShell entry points check the prepared Generation 3 lab and
 install each role's dashboard tools into the operator account. The VMs need
@@ -75,7 +91,8 @@ SSH prerequisites, native VM launch commands, and recorded operation. The
 [client](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/deploy/native-client-entry/Connect_AegisRoute_Client.ps1) and
 [destination](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/deploy/native-destination-entry/Connect_AegisRoute_Destination.ps1)
 connection stages document the historical lab bootstrap and its inputs.
-Rebuilding the full Generation 3 infrastructure from clean VMs remains open.
+Reproducing the full Generation 3 topology and trust configuration from clean
+VMs remains open.
 
 ### Live demo
 
