@@ -1,0 +1,80 @@
+[
+  {
+    "id": "e23a24f1b2ad",
+    "label": "Protected HTTP",
+    "source": "docs/research/native-order-e23a24f1b2ad.md",
+    "logs": {
+      "client": [
+        "HTTP_SIGNED_ROUTE_SELECTED role=client entry_port=17315 relays=B3-STAGED,A3-STAGED,C2",
+        "B3-STAGED: hybrid circuit 5235399405582893222 confirmed",
+        "A3-STAGED: hybrid circuit 16526923802886614020 confirmed",
+        "C2: hybrid circuit 18139361142004951395 confirmed",
+        "HTTP_LIVE_RETURN_PASS status=200 bytes=2240 body_sha256=296a6720e16944a4d412254481a938f743cb908b9ad0c59a255056c3ecb92c5a",
+        "HOP outbound B3-STAGED 5235399405582893222",
+        "HOP outbound A3-STAGED 16526923802886614020",
+        "HOP outbound C2 18139361142004951395"
+      ],
+      "destination": [
+        "HTTP_SIGNED_ROUTE_SELECTED role=destination entry_port=17311 relays=A2-STAGED,B1-STAGED,C1,D3",
+        "A2-STAGED: hybrid circuit 4522252666043715036 confirmed",
+        "B1-STAGED: hybrid circuit 8192893909071305368 confirmed",
+        "C1: hybrid circuit 1603196094731254311 confirmed",
+        "D3: hybrid circuit 12509956040729783059 confirmed",
+        "HTTP_DESTINATION_RETURN_SENT",
+        "HOP return A2-STAGED 4522252666043715036",
+        "HOP return B1-STAGED 8192893909071305368",
+        "HOP return C1 1603196094731254311",
+        "HOP return D3 12509956040729783059"
+      ]
+    }
+  },
+  {
+    "id": "bb2d8cec6a0f",
+    "label": "SFTP with VPN OFF",
+    "source": "docs/research/sftp-off-bb2d8cec6a0f.md",
+    "logs": {
+      "client": ["SFTP_BASELINE_HASH_PASS bytes=4194304 sha256=dbcdddaef42df16c7f85c0261890645f2a19946259e2a2dececcf9dcf9494307"],
+      "destination": ["SFTP_BASELINE_HASH_PASS bytes=4194304 sha256=dbcdddaef42df16c7f85c0261890645f2a19946259e2a2dececcf9dcf9494307"]
+    }
+  },
+  {
+    "id": "48f7b3ffcfc6",
+    "label": "Protected SFTP",
+    "source": "Live Hyper-V transfer and cleanup receipts supplied 2026-12-10",
+    "logs": {
+      "client": [
+        "HTTP_SIGNED_ROUTE_SELECTED role=client entry_port=17316 relays=C1,A1-STAGED,B1-STAGED",
+        "C1: hybrid circuit 7276793906606730949 confirmed",
+        "A1-STAGED: hybrid circuit 1090756099605511851 confirmed",
+        "B1-STAGED: hybrid circuit 8530452545702247768 confirmed",
+        "CLIENT_SFTP_HASH_PASS bytes=4194304 sha256=dbcdddaef42df16c7f85c0261890645f2a19946259e2a2dececcf9dcf9494307",
+        "SFTP_STREAM_RETIRE_SENT role=client",
+        "SFTP_NATIVE_STREAM_COMPLETE role=client sent=4205810 received=4206742 authenticated_halves_closed=2"
+      ],
+      "server": ["LIVE_ALLOW_RESTORED_DENY"],
+      "destination": [
+        "HTTP_SIGNED_ROUTE_SELECTED role=destination entry_port=17318 relays=C3,B2-STAGED,A2-STAGED,D3",
+        "C3: hybrid circuit 8259042020081548287 confirmed",
+        "B2-STAGED: hybrid circuit 3857048449979867787 confirmed",
+        "A2-STAGED: hybrid circuit 6739077761524122984 confirmed",
+        "D3: hybrid circuit 220110939863534073 confirmed",
+        "SFTP_STREAM_RETIRE_SENT role=destination",
+        "SFTP_NATIVE_STREAM_COMPLETE role=destination sent=4206742 received=4205810 authenticated_halves_closed=2",
+        "DESTINATION_SFTP_HASH_PASS bytes=4194304 sha256=dbcdddaef42df16c7f85c0261890645f2a19946259e2a2dececcf9dcf9494307",
+        "DESTINATION_SSH_SOURCE=10.52.0.10",
+        "DESTINATION_PROOF_CLEANUP_PASS tag=48f7b3ffcfc6"
+      ]
+    }
+  },
+  {
+    "id": "pKIYBx",
+    "label": "Control-plane boot cutover",
+    "source": "Persistent control-plane restart receipt supplied 2026-12-10",
+    "logs": {
+      "server": [
+        "CONTROL_BOOT_CUTOVER_PASS policies_and_state_reused=1 units=5",
+        "CONTROL_BOOT_DENY_CONFIRMED"
+      ]
+    }
+  }
+]

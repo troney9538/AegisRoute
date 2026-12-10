@@ -1,148 +1,212 @@
 # AegisRoute
 
-AegisRoute is an experimental secure-communications research platform inspired
-by onion-routing architectures.
+AegisRoute is an experimental secure-communications platform inspired by
+onion routing. The three-VM Hyper-V lab carries protected SFTP and HTTP
+between a client and a destination. The server runs the control plane and
+primary relay mesh. The client and server dashboards show the selected
+circuits, transfer receipts, and authorization state.
 
-## Research Goals
+## Verified in the lab
 
-AegisRoute is being developed to study:
+The [December 10, 2026 Generation 3 proof](https://github.com/troney9538/AegisRoute/commit/b1b6626fb62e8b5b958611fff40243878315f7ca)
+used 12 relays across primary domains A–D. The protected HTTP and SFTP
+runs used three outbound hops and a separately allocated four-hop return
+circuit. Both endpoints cleaned up after each proof, and the server restored
+all four authorization roles to DENY.
 
-- multi-hop encrypted communication
-- layered onion-style encryption
-- relay and route isolation
-- attack detection and telemetry
-- compromised-relay quarantine
-- circuit reconstruction
-- fresh cryptographic state after route changes
-- AI/ML-assisted defensive analysis
+| Check | Observed result |
+| --- | --- |
+| Ordinary SFTP | The client uploaded and downloaded a 4 MiB file over the ordinary lab entry and exit. Both copies matched the expected SHA-256 digest. See the [VPN OFF baseline](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/docs/research/sftp-off-bb2d8cec6a0f.md). |
+| Protected IPv4 SFTP | The same 4 MiB file made a protected round trip, both copies matched the digest, and the destination SSH journal recorded the application-facing source. |
+| Protected HTTP | The client verified the 2,240-byte response body by SHA-256. The destination journal recorded `127.0.0.1` as the HTTP application peer. |
+| Authenticated IPv6 relay transport | The deployed mesh carried fresh authenticated relay responses from C1 to D1 and from D1 to C1. |
 
-AegisRoute is a research extension and is not an implementation of the Tor
-network or Tor protocol.
+## How the live service works
 
-## Architecture
+1. The Controller uses the authenticated relay inventory and signed health
+   observations to build candidates. It requires distinct domains within a
+   circuit, prefers routes with fewer degraded relays and less overlap with
+   existing allocations, and breaks ties among equally ranked candidates.
+   Policy must approve the selection before the Controller issues credentials.
+2. The Controller plan identifies the relay order, inventory generation,
+   per-hop circuit IDs, and signed authorizations. Each direction gets an
+   independent allocation. A retry can retain its existing allocation.
+3. The sending endpoint establishes keys directly with each selected relay.
+   X25519 and ML-KEM-768 supply two shared secrets. HKDF-SHA-256 binds the
+   traffic keys to the handshake transcript. Relay authentication uses Ed25519
+   and ML-DSA-65 signatures, and the peers confirm the keys before use.
+   ChaCha20-Poly1305 protects the onion layers. The handshake's secure
+   buffers wipe temporary key material when it leaves scope. The endpoint
+   clears its hop keys when it retires the circuit.
+4. The destination boundary delivers the protected traffic to its local
+   application. The proof runners confirm the result, retire their temporary
+   workers, and close the authorization window.
 
-The experimental data path is designed around multiple isolated relay domains:
+The routers carry streams between isolated lab networks. The relays implement
+protocol and cryptographic processing. The IPv6 evidence covers the tested
+relay transport. The application evidence covers the named IPv4 SFTP and HTTP
+runs.
 
-Client -> Entry -> Domain A -> Domain B -> Domain C -> Domain D -> Exit -> Server
+## Lab deployment
 
-A standby Domain E is reserved for recovery experiments.
+These Windows PowerShell entry points check the prepared Generation 3 lab and
+install each role's dashboard tools into the operator account. The VMs need
+their assigned lab interfaces, existing trusted SSH access, and deployed
+Generation 3 service configuration.
 
-Domain routing and relay processing are intentionally separated. Router
-components provide controlled network transport between experimental networks,
-while relay components implement AegisRoute protocol and cryptographic
-processing.
+| VM | Installation entry point | Existing runtime checked |
+| --- | --- | --- |
+| Server | [Install-AegisRouteServer.ps1](deploy/Install-AegisRouteServer.ps1) | Control plane and primary relay mesh |
+| Client | [Install-AegisRouteClient.ps1](deploy/Install-AegisRouteClient.ps1) | Operator dashboard and protected client peer |
+| Destination | [Install-AegisRouteDestination.ps1](deploy/Install-AegisRouteDestination.ps1) | Destination boundary, SFTP, and loopback HTTP |
 
-## Implementation
+From the repository root, check the three roles first:
 
-### C++
+```powershell
+& './deploy/Install-AegisRouteServer.ps1' -PreflightOnly
+& './deploy/Install-AegisRouteClient.ps1' -PreflightOnly
+& './deploy/Install-AegisRouteDestination.ps1' -PreflightOnly
+```
 
-The C++ data plane will implement:
+Run the same scripts without `-PreflightOnly` to install the dashboard tools.
+See the [terminal dashboard guide](deploy/terminal-dashboard/README.md) for
+SSH prerequisites, native VM launch commands, and recorded operation. The
+[original server stage](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/deploy/native-mesh/SERVER_STAGE.md) and
+[client](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/deploy/native-client-entry/Connect_AegisRoute_Client.ps1) and
+[destination](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/deploy/native-destination-entry/Connect_AegisRoute_Destination.ps1)
+connection stages document the historical lab bootstrap and its inputs.
+Rebuilding the full Generation 3 infrastructure from clean VMs remains open.
 
-- client processing
-- relay processing
-- protocol cells
-- circuit state
-- onion encapsulation
-- cryptographic operations
-- sequence and replay protection
+### Live demo
 
-### Python
+On the client dashboard, run **N** for ordinary SFTP, then **S** for
+protected SFTP using the same file. On the server dashboard, watch the active
+run and match each protected entry port to its endpoint receipt. **H** runs
+protected HTTP. **P** runs protected HTTP and checks the proof
+application's status-page exposure, distinct-domain route admission, and
+relay-account power-telemetry permissions. The receipts describe the
+tested configuration and policy cases.
 
-The Python control and research plane will implement:
+## Research scope and open work
 
-- controller services
-- relay directory and trust information
-- telemetry collection
-- security analysis
-- experiment orchestration
-- AI/ML integration
+- E/F reserve infrastructure is staged. End-to-end emergency failover
+  validation remains open.
+- Endpoint IPv6 masking, DNS leak checks, and broader traffic analysis remain
+  open.
+- Automatic quarantine, recovery, and advisory ML experiments remain research
+  work. Deterministic policy controls route eligibility and authorization.
+  Keep private keys, credentials, and decrypted application payloads outside
+  analytic inputs.
+- General deployment and independent security review remain open. The
+  repository is intended for controlled research in an isolated lab.
 
-## Cryptographic Architecture
+## Build and verification
 
-AegisRoute is developing a mandatory hybrid classical/post-quantum
-cryptographic architecture.
+The [verified Generation 3 source](https://github.com/troney9538/AegisRoute/tree/b1b6626fb62e8b5b958611fff40243878315f7ca)
+uses C++23, CMake 3.25 or newer, and OpenSSL with the required primitives and
+provider support. Its local regression gate is `./scripts/verify-regression.sh`.
+See the [development verification policy](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/docs/DEVELOPMENT_VERIFICATION.md)
+for the test manifest and release criteria. An earlier component baseline
+passed all 25 registered tests before hybrid transcript integration.
 
-### Implemented Cryptographic Components
+## SQLite Persistent Security-State Storage
 
-The C++ cryptographic library includes:
+AegisRoute includes experimental SQLite persistence for control-plane
+security state, including health-report replay protection, epoch
+history, and relay authorization.
 
-- X25519 elliptic-curve key agreement
-- ML-KEM-768 post-quantum key encapsulation
-- Ed25519 digital signatures
-- ML-DSA-65 post-quantum digital signatures
-- mandatory dual-signature signing and verification
-- HKDF-SHA-256 key derivation
-- transcript-bound hybrid traffic-key derivation
-- separate forward and reverse traffic keys
-- ChaCha20-Poly1305 authenticated encryption
-- onion-layer encryption and decryption components
-- secure-buffer cleanup for supported sensitive values
+The subsystem uses C++23 and SQLite3.
 
-The hybrid key schedule combines X25519 and ML-KEM-768 shared secrets.
-Both contributions are mandatory; classical-only fallback is not an
-acceptable completed hybrid handshake.
+### Database Schema
 
-Hybrid signature verification requires successful verification of both
-Ed25519 and ML-DSA-65 signatures.
+- V1: Initial persistent health-report replay state.
+- V2: Adds epoch-history and relay-authorization structures.
 
-Cryptographic primitives use vetted library APIs, including OpenSSL,
-rather than custom cryptographic primitive implementations.
+V1-to-V2 migration is explicit. Provisioning does not automatically
+migrate an existing database.
 
-### Development Status
+### Storage Security Policy
 
-The cryptographic components above are implemented and tested individually,
-but they are not yet integrated into a complete authenticated hybrid
-relay handshake.
+Database provisioning and migration require an explicitly supplied
+storage-policy configuration file.
 
-The existing runtime circuit handshake remains an experimental
-X25519-only implementation.
+The configuration loader enforces:
 
-The following security capabilities are still under development:
+- An absolute, normalized configuration path.
+- Root-owned configuration directories and path ancestors.
+- A root-owned regular configuration file.
+- Rejection of symbolic links in the configuration path.
+- Rejection of group- or other-writable configuration files and
+  path ancestors.
+- Exactly one hard link for the configuration file.
+- A maximum configuration size of 16 KiB.
+- A database-owner UID matching the process effective UID.
 
-- canonical hybrid handshake transcript construction and validation
-- trusted relay identity and public-key distribution
-- transcript-bound relay authentication
-- mandatory hybrid key exchange in the runtime handshake
-- explicit handshake key confirmation
-- completed bidirectional encrypted circuit transport
-- runtime replay protection and rekeying
-- authenticated multi-domain circuit extension
-- automatic compromised-relay quarantine and circuit recovery
+Supported configuration directives:
 
-The hybrid transcript interface and hashing implementation are currently
-under development and have not yet been integrated into the regression suite.
+- database_owner_uid (required)
+- trusted_administrator_uid (optional)
+- approved_administrative_path (repeatable)
 
-AegisRoute must not be treated as a production-ready VPN or anonymity
-system.
+Approved administrative paths require a trusted administrator UID.
 
-## Testing
+The configuration must be installed and protected by an authorized
+administrator. The database service account must not be able to
+modify the configuration.
 
-The committed development baseline contains 25 registered CTest tests.
+### Database Provisioning
 
-At the latest completed full regression run:
+CMake target: aegis-db-provision
 
-- 25 tests passed
-- 0 tests failed
-- registered test identities matched the expected manifest
-- the complete CMake project built successfully
+Command syntax:
 
-This test result applies to the committed baseline before the current
-uncommitted hybrid transcript implementation.
+    aegis-db-provision --config /absolute/path/storage-policy.conf --create /absolute/path/replay.db
 
-Passing component tests does not establish end-to-end protocol security,
-anonymity, or resistance to active network attacks.
+The process must execute under the UID authorized by the storage
+policy.
 
-## Security Boundary
+### Explicit Database Migration
 
-AI/ML components are advisory.
+CMake target: aegis-db-migrate
 
-Deterministic AegisRoute security policy remains responsible for decisions such
-as relay quarantine, route eligibility, circuit replacement, and recovery.
+Command syntax:
 
-AI/ML components must not receive private cryptographic keys, credentials, or
-protected decrypted payloads.
+    aegis-db-migrate --config /absolute/path/storage-policy.conf --migrate /absolute/path/replay.db
 
-## Laboratory Use
+Migration must occur only during an authorized maintenance operation,
+after application compatibility has been verified and an appropriate
+database backup has been preserved.
 
-AegisRoute is intended for controlled cybersecurity and cryptography research
-inside an isolated, user-owned laboratory environment.
+Do not migrate an operational V1 database while its controller still
+requires the V1 schema.
+
+### SQLite Integration Validation
+
+The configuration-driven provisioner and migrator have been tested
+in isolated laboratory environments.
+
+Completed validation includes:
+
+- Strict C++23 compilation through the project CMake configuration.
+- Storage-policy parser and filesystem security rejection tests.
+- Rejection of untrusted, mismatched-UID, symbolic-link, and
+  group/other-writable configuration files.
+- Provisioning of disposable V1 SQLite databases.
+- Explicit V1-to-V2 migration.
+- Preservation of three synthetic replay-state records.
+- SQLite integrity verification.
+- Verification of required V2 tables and index.
+- Verification of database ownership and mode 0600.
+
+These tests do not establish production readiness or comprehensive
+security assurance.
+
+At this SQLite checkpoint, the isolated CMake configuration registered 29
+CTest tests. The project built and all 29 tests passed.
+
+The SQLite-specific security, provisioning, and migration checks
+were performed separately and are not included in the 29 CTest tests.
+
+The operational controller database remained on V1 at this checkpoint.
+Verify the deployed schema and application compatibility before planning a
+migration.
