@@ -141,4 +141,14 @@ if(BUILD_TESTING)
     target_link_libraries(aegis-native-http-managed-peer PRIVATE
         AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol
         AegisRoute::Persistence OpenSSL::SSL Threads::Threads)
+
+    add_executable(aegis-native-sftp-stream-peer tests/native_sftp_stream_peer.cpp)
+    target_compile_features(aegis-native-sftp-stream-peer PRIVATE cxx_std_23)
+    target_compile_options(aegis-native-sftp-stream-peer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_include_directories(aegis-native-sftp-stream-peer PRIVATE
+        "${PROJECT_SOURCE_DIR}/cpp/trust/include"
+        "${PROJECT_SOURCE_DIR}/cpp/relay/src")
+    target_link_libraries(aegis-native-sftp-stream-peer PRIVATE
+        AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol
+        AegisRoute::Persistence OpenSSL::SSL Threads::Threads)
 endif()

@@ -9,6 +9,7 @@
 #undef main
 #include <aegis/control/native_boundary_delivery.hpp>
 #include <aegis/control/native_boundary_peer_driver.hpp>
+#include "../src/native_entry_map_config.hpp"
 #include <sqlite3.h>
 #include <pwd.h>
 #include <thread>
@@ -127,7 +128,7 @@ void fetch_fixture_http_response(
 
 void boundary(const rm::Config& cfg, const rm::Keys& keys,
               const rm::Nonce& transaction, const std::filesystem::path& pins,
-              const std::filesystem::path& output)
+              const std::filesystem::path& output, const control::NativeEntryMap& entry_map)
 {
     using namespace control;
     const bool exiting=cfg.role=="destination";
@@ -149,7 +150,12 @@ void boundary(const rm::Config& cfg, const rm::Keys& keys,
         reply=rm::decode_boundary_reply(rpc(cfg,keys,request));
         if(reply.status!=0){std::this_thread::sleep_for(std::chrono::milliseconds(250));continue;}
         const auto& b=reply.terminal.binding;
-        trusted.relay={"aegis-native-issuer-v1",b.relay_id,"native-"+b.relay_id+"-v1",1,
+        const auto* expected_relay = entry_map.find(b.relay_id);
+        rm::require(expected_relay && b.inventory_generation == entry_map.generation() &&
+                    b.relay_instance_id == expected_relay->instance_id,
+                    "terminal is outside the configured relay generation or instance");
+        trusted.relay={"aegis-native-issuer-v1",expected_relay->relay_id,expected_relay->instance_id,
+            entry_map.generation(),
             rm::public_pin("/etc/aegisroute/bootstrap-server/allocation.pub"),rm::public_pin(pins/"grant.pub")};
         trusted.boundary=exiting?NativeBoundary::exit:NativeBoundary::edge;
         trusted.boundary_id=cfg.peer;trusted.boundary_instance_id=exiting?"native-exit-v1":"native-edge-v1";
@@ -236,7 +242,7 @@ void boundary(const rm::Config& cfg, const rm::Keys& keys,
 }
 void sender(const rm::Config& cfg, const rm::Keys& keys,
             const rm::Nonce& transaction, const std::filesystem::path& pins,
-            const std::filesystem::path& input)
+            const std::filesystem::path& input, const control::NativeEntryMap& entry_map)
 {
     const bool returning = cfg.role == "destination";
     std::ifstream record_file(input, std::ios::binary);
@@ -258,12 +264,16 @@ void sender(const rm::Config& cfg, const rm::Keys& keys,
         const auto authority=rm::public_pin(pins/"authority.pub");
         rm::verify_reply(reply,request,cfg,keys.pub,authority);
         const auto trust=rm::verify_trust(reply,authority,cfg.peer,keys.pub);
-        const std::array<std::string, 12> entries{"A1-STAGED", "A2-STAGED", "A3-STAGED", "B1-STAGED", "B2-STAGED", "B3-STAGED", "C1", "C2", "C3", "D1", "D2", "D3"};
-        rm::require(!reply.relay_ids.empty(), "signed route has no entry");
-        const auto it = std::find(entries.begin(), entries.end(), reply.relay_ids.front());
-        rm::require(it != entries.end(), "signed entry identity is outside deployed entry bank");
-        const auto port = static_cast<std::uint16_t>(17310 + std::distance(entries.begin(), it));
-        const RelayEndpoint entry{cfg.server, port, *it};
+        rm::require(!trust.relays.empty(), "signed route has no entry");
+        const auto entry_port = [&](const auto& relay) {
+            return entry_map.lookup(relay.inventory_generation, relay.relay_id, relay.relay_instance_id);
+        };
+        rm::require(std::all_of(trust.relays.begin(), trust.relays.end(),
+                    [&](const auto& relay) { return entry_port(relay).has_value(); }),
+                    "signed route is outside the configured relay generation or instance");
+        const auto& first = trust.relays.front();
+        const auto port = *entry_port(first);
+        const RelayEndpoint entry{cfg.server, port, first.relay_id};
         std::cout << "HTTP_SIGNED_ROUTE_SELECTED role=" << cfg.role << " entry_port=" << port << " relays=";
         for (std::size_t i = 0; i < reply.relay_ids.size(); ++i) {
             if (i != 0) std::cout << ',';
@@ -323,19 +333,21 @@ int main(int argc,char** argv)
         const std::filesystem::path pins = argv[4];
         rm::Keys keys;
         rm::load_private(keys, argv[5], pins / (cfg.peer + ".pub"));
+        const auto entry_map = controller::load_native_entry_map();
+        rm::require(entry_map.has_value(), "invalid root-owned entry map");
         const std::string_view mode = argv[1];
         if (mode == "boundary") {
             const std::filesystem::path record = argv[6];
-            boundary(cfg, keys, transaction, pins, record);
+            boundary(cfg, keys, transaction, pins, record, *entry_map);
             if (cfg.role == "destination") {
                 auto response = record;
                 response += ".response";
-                sender(cfg, keys, transaction, pins, response);
+                sender(cfg, keys, transaction, pins, response, *entry_map);
                 std::cout << "HTTP_DESTINATION_RETURN_SENT" << std::endl;
             }
         } else {
             rm::require(mode == "send", "unknown operation");
-            sender(cfg, keys, transaction, pins, argv[6]);
+            sender(cfg, keys, transaction, pins, argv[6], *entry_map);
         }
         return 0;
     }catch(const std::exception& e){std::cerr<<"CROSS_VM_DATA_FAILED: "<<e.what()<<'\n';return 1;}
