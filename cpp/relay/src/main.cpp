@@ -427,7 +427,8 @@ struct DownstreamReply
 bool forward_cell(
     const RelayConfig& config,
     const std::vector<std::uint8_t>& wire_cell,
-    DownstreamReply* reply = nullptr)
+    DownstreamReply* reply = nullptr,
+    bool wait_for_native_dispatch = false)
 {
     if (!config.has_next_hop()) {
         return reply == nullptr;
@@ -534,6 +535,27 @@ bool forward_cell(
         }
 
         reply->wire = std::move(response_wire);
+    }
+    else if (wait_for_native_dispatch) {
+        // A native data cell must finish downstream dispatch before
+        // the upstream connection closes and retirement can follow.
+        if (::shutdown(forward_fd, SHUT_WR) != 0) {
+            std::cerr << "Native data forwarding: half-close failed\n";
+            ::close(forward_fd);
+            return false;
+        }
+
+        std::uint8_t unexpected{};
+        ssize_t received = 0;
+        do {
+            received = ::recv(forward_fd, &unexpected, sizeof(unexpected), 0);
+        } while (received < 0 && errno == EINTR);
+
+        if (received != 0) {
+            std::cerr << "Native data forwarding: downstream close not observed\n";
+            ::close(forward_fd);
+            return false;
+        }
     }
 
     ::close(forward_fd);
@@ -2804,7 +2826,9 @@ bool process_connection(
 
             if (!forward_cell(
                     data_config,
-                    forwarded_result.bytes)) {
+                    forwarded_result.bytes,
+                    nullptr,
+                    native_mode)) {
 
                 std::cerr
                     << "RELAY_DATA forwarding: FAILED\n";
