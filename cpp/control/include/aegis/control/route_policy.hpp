@@ -48,6 +48,11 @@ public:
         std::chrono::milliseconds maximum_age,
         RouteOperatingMode mode = RouteOperatingMode::normal) const
     {
+        if (mode != RouteOperatingMode::normal &&
+            mode != RouteOperatingMode::emergency) {
+            return {RouteDecision::relay_not_eligible};
+        }
+
         // Three hops minimum; four distinct primary domains.
         // Larger routes require a separately approved policy.
         if (candidate.relay_ids.size() < 3 ||

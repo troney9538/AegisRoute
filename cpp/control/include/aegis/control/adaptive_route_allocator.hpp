@@ -29,7 +29,8 @@ public:
         std::chrono::milliseconds maximum_age,
         std::size_t hop_count,
         const std::vector<RouteCandidate>& active_routes,
-        RouteOperatingMode mode = RouteOperatingMode::normal
+        RouteOperatingMode mode = RouteOperatingMode::normal,
+        const std::set<std::string>& excluded_relays = {}
     ) const
     {
         if ((mode != RouteOperatingMode::normal &&
@@ -52,7 +53,8 @@ public:
         std::vector<RelayRecord> eligible;
 
         for (const auto& relay : records) {
-            if (relay.instance_id.empty()) {
+            if (relay.instance_id.empty() ||
+                excluded_relays.contains(relay.relay_id)) {
                 continue;
             }
 

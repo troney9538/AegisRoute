@@ -118,7 +118,9 @@ public:
             std::chrono::steady_clock::now(),
             std::chrono::seconds{30},
             hop_count,
-            occupied);
+            occupied,
+            RouteOperatingMode::normal,
+            quarantined_relays_);
 
         if (!selection) {
             return false;
@@ -743,7 +745,11 @@ public:
             return CircuitTransitionResult::invalid_circuit;
         }
 
-        return circuit->quarantine();
+        const auto result = circuit->quarantine();
+        if (result == CircuitTransitionResult::applied) {
+            staged_routes_.erase(Key{session_id, direction});
+        }
+        return result;
     }
 
     [[nodiscard]] CircuitTransitionResult begin_replacement(
@@ -920,6 +926,41 @@ public:
         }
 
         return bind_route(session_id, direction, relay_ids);
+    }
+
+    [[nodiscard]] bool stage_adaptive_replacement_route(
+        const std::string& session_id,
+        CircuitDirection direction,
+        const RouteEvaluationService& evaluation,
+        const ControllerPolicyClient& policy,
+        std::size_t hop_count)
+    {
+        const auto* circuit = find(session_id, direction);
+        const Key key{session_id, direction};
+        if (circuit == nullptr ||
+            circuit->state() != CircuitSecurityState::replacement_pending ||
+            staged_routes_.contains(key)) {
+            return false;
+        }
+
+        std::vector<RouteCandidate> occupied;
+        for (const auto* routes : {&routes_, &staged_routes_}) {
+            for (const auto& entry : *routes) {
+                occupied.push_back(RouteCandidate{entry.second});
+            }
+        }
+
+        const auto selection = AdaptiveRouteAllocator{}.select(
+            evaluation,
+            std::chrono::steady_clock::now(),
+            std::chrono::seconds{30},
+            hop_count,
+            occupied,
+            RouteOperatingMode::normal,
+            quarantined_relays_);
+
+        return selection && stage_policy_approved_replacement_route(
+            session_id, direction, selection->route.relay_ids, policy);
     }
 
     [[nodiscard]] bool stage_policy_approved_replacement_route(

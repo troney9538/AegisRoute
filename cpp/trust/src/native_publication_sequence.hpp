@@ -18,7 +18,7 @@ CREATE TABLE native_publication_sequence (
 )SQL";
 inline constexpr char native_authorization_observation_schema[]=R"SQL(
 CREATE TABLE native_publication_authorization (
- role TEXT NOT NULL CHECK(role IN ('client','edge','exit')),
+ role TEXT NOT NULL CHECK(role IN ('client','edge','exit','http_return')),
  identity TEXT NOT NULL CHECK(length(identity)>0 AND length(identity)<=128),
  version BLOB NOT NULL CHECK(typeof(version)='blob' AND length(version)=8),
  body_hash BLOB NOT NULL CHECK(typeof(body_hash)='blob' AND length(body_hash)=32),

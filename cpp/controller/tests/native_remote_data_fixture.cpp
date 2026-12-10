@@ -126,7 +126,7 @@ int main(int argc,char** argv){
                     boundary.identity=role==control::NativeBoundary::edge?"aegisroute-client":"aegisroute-destination";
                     boundary.instance_id=role==control::NativeBoundary::edge?"native-edge-v1":"native-exit-v1";
                     boundary.address=role==control::NativeBoundary::edge?"10.51.0.10":"10.52.0.10";
-                    boundary.port=17443;
+                    boundary.port=17444;
                     boundary.inventory_generation=1;
                     boundary.expires_at=now+45;
                     boundary.revoked=false;

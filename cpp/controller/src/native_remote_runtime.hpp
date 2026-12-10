@@ -8,12 +8,31 @@
 namespace aegis::controller {
 [[nodiscard]] inline bool remote_owner_current(const control::NativeCredentialIpcSession& owner){
     try{
-        if(owner.authorized_uid!=static_cast<uid_t>(-1) || owner.initiator_id!="aegisroute-client")return false;
-        const auto cfg=control::remote::configuration("client");
+        if (owner.authorized_uid != static_cast<uid_t>(-1)) return false;
+        const bool client = owner.initiator_id == "aegisroute-client";
+        const bool destination_return =
+            owner.initiator_id == "aegisroute-destination" &&
+            owner.direction == control::ExtensionGrantDirection::return_path;
+        if (!client && !destination_return) return false;
+        const auto cfg = control::remote::configuration(client ? "client" : "destination");
         return control::remote::same(owner.initiator_keys,control::remote::peer_pin(cfg));
     }catch(...){return false;
     }
 }
+[[nodiscard]] inline std::optional<std::uint64_t> http_return_parent_deadline(
+    const control::SignedNativeTerminalAuthorization* terminal,
+    std::uint64_t session_expires, std::uint64_t now,
+    const std::string& role, const std::string& peer)
+{
+    if (!terminal || now == 0 || session_expires <= now ||
+        terminal->binding.expires_at_unix_seconds <= now ||
+        !control::remote::boundary_recipient(role, peer,
+            control::ExtensionGrantDirection::outbound, *terminal)) {
+        return std::nullopt;
+    }
+    return std::min(session_expires, terminal->binding.expires_at_unix_seconds);
+}
+
 class NativeRemoteRuntime final {
 public:
     NativeRemoteRuntime(control::ControllerCircuitLifecycle& lifecycle,NativeRouteInputs& inputs,
@@ -70,7 +89,8 @@ private:
     std::optional<control::SignedNativeTerminalAuthorization> terminal;
     std::uint64_t delivery_expires{};
     };
-    using Key=std::tuple<std::string,control::ExtensionGrantDirection,std::uint8_t>;
+    using Key = std::tuple<std::string, control::ExtensionGrantDirection,
+                           std::uint8_t, control::remote::Nonce>;
     void prune(){
         const auto now=control::native_credential_time();
         for(auto i=sessions_.begin();i!=sessions_.end();){
@@ -86,13 +106,42 @@ private:
         using namespace control::remote;
         Reply reply;
         reply.status=1;
-        if(cfg.role!="client"){reply.status=2;
-        return reply;
+        const bool http_return = request.operation == open_http_return &&
+            request.direction == ExtensionGrantDirection::return_path &&
+            request.hops == 4;
+        if (cfg.role != (http_return ? "destination" : "client")) {
+            reply.status = 2;
+            return reply;
         }
-        if(request.operation!=1 || (request.direction!=ExtensionGrantDirection::outbound && request.direction!=ExtensionGrantDirection::return_path) ||
-            (request.hops!=3 && request.hops!=4)){reply.status=4;return reply;}
+        const bool legacy_allocation = request.operation == 1 &&
+            (request.direction == ExtensionGrantDirection::outbound ||
+             request.direction == ExtensionGrantDirection::return_path) &&
+            (request.hops == 3 || request.hops == 4);
+        const bool http_outbound = request.operation == open_http_transaction &&
+            request.direction == ExtensionGrantDirection::outbound &&
+            request.hops == 3;
+        if (!legacy_allocation && !http_outbound && !http_return) {
+            reply.status = 4;
+            return reply;
+        }
         prune();
-        const Key key{cfg.peer,request.direction,request.hops};
+        const auto now = native_credential_time();
+        auto owner_expiry = now + 120;
+        if (http_return) {
+            const Key outbound_key{"aegisroute-client",
+                ExtensionGrantDirection::outbound, 3, request.transaction_id};
+            const auto outbound = sessions_.find(outbound_key);
+            if (outbound == sessions_.end()) return reply;
+            const auto& parent = outbound->second;
+            const auto parent_deadline = http_return_parent_deadline(
+                parent.terminal ? &*parent.terminal : nullptr,
+                parent.expires, now, cfg.role, cfg.peer);
+            if (!parent_deadline || !remote_owner_current(parent.owner) ||
+                !same(peer, peer_pin(cfg))) return reply;
+            owner_expiry = std::min(owner_expiry, *parent_deadline);
+        }
+        const Key key{cfg.peer, request.direction, request.hops,
+                      request.transaction_id};
         auto found=sessions_.find(key);
         const auto direction=request.direction==ExtensionGrantDirection::outbound?CircuitDirection::forward:CircuitDirection::return_path;
         if(found==sessions_.end()){
@@ -101,7 +150,7 @@ private:
             std::ostringstream name;
             name<<"rns-";
             for(unsigned i=0;i<16;++i)name<<std::hex<<std::setfill('0')<<std::setw(2)<<unsigned(random[i]);
-            Session value{{static_cast<uid_t>(-1),name.str(),cfg.peer,peer,request.direction},native_credential_time()+120,request.hops,std::nullopt,0};
+            Session value{{static_cast<uid_t>(-1),name.str(),cfg.peer,peer,request.direction},owner_expiry,request.hops,std::nullopt,0};
             if(!remote_owner_current(value.owner) || !lifecycle_.create(value.owner.session_id,direction))return reply;
             found=sessions_.emplace(key,std::move(value)).first;
         }
@@ -141,9 +190,18 @@ private:
         using namespace control;
         using namespace control::remote;
         BoundaryReply reply;
-        if(request.operation!=2 || (request.hops!=3 && request.hops!=4))return reply;
+        const bool legacy_fetch = request.operation == 2 &&
+            (request.hops == 3 || request.hops == 4);
+        const bool http_outbound_fetch = request.operation == fetch_http_terminal &&
+            request.direction == ExtensionGrantDirection::outbound &&
+            request.hops == 3 && cfg.role == "destination";
+        const bool http_return_fetch = request.operation == fetch_http_terminal &&
+            request.direction == ExtensionGrantDirection::return_path &&
+            request.hops == 4 && cfg.role == "client";
+        if (!legacy_fetch && !http_outbound_fetch && !http_return_fetch) return reply;
         prune();
-        const Key key{"aegisroute-client",request.direction,request.hops};
+        const Key key{http_return_fetch ? "aegisroute-destination" : "aegisroute-client",
+                      request.direction, request.hops, request.transaction_id};
         const auto found=sessions_.find(key);
         if(found==sessions_.end())return reply;
         const auto& session=found->second;
@@ -179,7 +237,7 @@ private:
         Bytes request;
         require(channel.receive(fd,20,request,deadline) && eof(fd,deadline),"remote encrypted request rejected");
         const auto decoded=decode_request(request);
-        if(decoded.operation==2){
+        if (decoded.operation == 2 || decoded.operation == fetch_http_terminal) {
             const auto reply=boundary_delivery(cfg,decoded);
             require(same(peer,peer_pin(cfg)) && channel.send(fd,21,encode_boundary_reply(reply),deadline),
                 "remote terminal response release failed");

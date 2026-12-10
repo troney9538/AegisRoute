@@ -11,7 +11,7 @@ CREATE TABLE native_authorization_identity (
  generation BLOB NOT NULL CHECK(typeof(generation)='blob' AND length(generation)=8)
 );
 CREATE TABLE native_authorization (
- role TEXT NOT NULL CHECK(role IN ('client','edge','exit')),
+ role TEXT NOT NULL CHECK(role IN ('client','edge','exit','http_return')),
  identity TEXT NOT NULL CHECK(length(identity)>0 AND length(identity)<=128),
  key_hash BLOB NOT NULL CHECK(typeof(key_hash)='blob' AND length(key_hash)=32),
  version BLOB NOT NULL CHECK(typeof(version)='blob' AND length(version)=8),

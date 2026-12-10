@@ -40,6 +40,10 @@ public:
         std::set<std::string> expected={"version","generation","issuer_key_id","authority_config","allocation_pin","grant_pin",
             "client_id","client_pin","authorization_database","relay_count"};
         for(const auto* prefix:{"edge","exit"})for(const auto* suffix:{"id","instance","address","port","pin"})expected.insert(std::string(prefix)+"_"+suffix);
+        if (values.contains("http_return")) {
+            require(values.at("http_return") == "1", "invalid HTTP return policy");
+            expected.insert("http_return");
+        }
         const auto count=number(values.at("relay_count"));
         require(count==12,"expected twelve pinned candidate relays");
         for(unsigned i=0;i<count;++i)for(const auto* suffix:{"id","instance","pin"})expected.insert("relay."+std::to_string(i)+"."+suffix);
@@ -96,6 +100,17 @@ public:
         const bool allowed=authorizations.at("client").permits(now);
         control::NativeInitiatorCredential owner{values.at("client_id"),client,generation,allowed?std::min(now+45,authorizations.at("client").expires_at):now+45,!allowed,allowed};
         result.credentials.emplace(owner.identity,owner);
+        if (values.contains("http_return")) {
+            const auto& destination = boundaries.at(control::NativeBoundary::exit);
+            const auto& state = authorizations.at("http_return");
+            const bool permitted = state.permits(now);
+            control::NativeInitiatorCredential return_owner{
+                destination.identity, destination.identity_keys, generation,
+                permitted ? std::min(now + 45, state.expires_at) : now + 45,
+                !permitted, permitted};
+            require(result.credentials.emplace(return_owner.identity, return_owner).second,
+                    "HTTP return identity duplicates client identity");
+        }
         result.boundaries=boundaries;
         for(auto& [role,boundary]:result.boundaries){
             const auto& state=authorizations.at(role==control::NativeBoundary::edge?"edge":"exit");
@@ -109,11 +124,16 @@ public:
         result["client"]={values.at("client_id"),control::remote::digest(client),1,0,false};
         for(const auto& [role,boundary]:boundaries)
             result[role==control::NativeBoundary::edge?"edge":"exit"]={boundary.identity,control::remote::digest(boundary.identity_keys),1,0,false};
+        if (values.contains("http_return")) {
+            const auto& destination = boundaries.at(control::NativeBoundary::exit);
+            result["http_return"] = {destination.identity,
+                control::remote::digest(destination.identity_keys), 1, 0, false};
+        }
         return result;
     }
     void validate_authorizations(const trust::NativeAuthorizations& authorizations) const{
         const auto expected=expected_authorizations();
-        require(authorizations.size()==3,"missing native authorization roles");
+        require(authorizations.size()==expected.size(),"unexpected native authorization roles");
         for(const auto& [role,value]:expected){
             const auto& actual=authorizations.at(role);
             require(actual.identity==value.identity && actual.key_hash==value.key_hash && actual.version>0,"native authorization identity/key binding rejected");
@@ -149,6 +169,11 @@ void verify(const Policy& policy,const std::filesystem::path& output){
         for(const auto& [role,boundary]:actual.boundaries){
             auto& state=authorizations.at(role==control::NativeBoundary::edge?"edge":"exit");
             state.allowed=!boundary.revoked;state.expires_at=boundary.expires_at;
+        }
+        if (auto state = authorizations.find("http_return"); state != authorizations.end()) {
+            const auto& destination = actual.credentials.at(state->second.identity);
+            state->second.allowed = !destination.revoked && destination.circuit_initiation_allowed;
+            state->second.expires_at = destination.expires_at;
         }
         const auto expected=policy.snapshot(id,instance,actual.sequence,actual.issued_at,authorizations);
         Bytes expected_bytes,actual_bytes;

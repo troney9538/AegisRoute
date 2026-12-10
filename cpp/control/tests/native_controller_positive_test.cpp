@@ -1252,6 +1252,42 @@ int main()
                   CircuitTransitionResult::applied, "Cleanup guard fixture activates its retained route");
         check(!controller.retire_unactivated_native_allocation("session-one", returning),
               "Enrollment cleanup cannot erase an activated allocation");
+
+        const std::vector<std::string> first_replacement{"A1", "B1", "C1"};
+        constexpr auto applied = CircuitTransitionResult::applied;
+        constexpr auto denied = CircuitTransitionResult::verification_required;
+
+        check(controller.quarantine("session-one", returning) == applied &&
+              controller.begin_replacement("session-one", returning) == applied &&
+              controller.stage_policy_approved_replacement_route(
+                  "session-one", returning, first_replacement, cleanup_policy),
+              "Quarantined circuit accepts its first replacement");
+        check(controller.quarantine("session-one", returning) == applied &&
+              controller.begin_replacement("session-one", returning) == applied,
+              "Repeated quarantine discards the prior staged replacement");
+        check(!controller.stage_adaptive_replacement_route(
+                  "session-one", returning, evaluation, unavailable_policy, 4),
+              "Adaptive replacement cannot stage without Policy approval");
+        check(controller.stage_adaptive_replacement_route(
+                  "session-one", returning, evaluation, cleanup_policy, 4),
+              "Adaptive retry stages a four-hop replacement");
+        check(!controller.stage_adaptive_replacement_route(
+                  "session-one", returning, evaluation, cleanup_policy, 4),
+              "Adaptive retry cannot overwrite the staged route");
+        check(controller.route_selected(
+                  "session-one", returning, unavailable_policy) == denied,
+              "Replacement selection still requires Policy approval");
+        check(controller.route_selected(
+                  "session-one", returning, cleanup_policy) == applied &&
+              controller.key_exchange_completed(
+                  "session-one", returning, true, true) == applied,
+              "Approved replacement advances after authenticated fresh keys");
+        check(controller.activate_replacement(
+                  "session-one", returning, unavailable_policy, true, true) == denied,
+              "Replacement activation still requires Policy approval");
+        check(controller.activate_replacement(
+                  "session-one", returning, cleanup_policy, true, true) == applied,
+              "Verified replacement activates after retry");
     }
 
     ::kill(child, SIGTERM);

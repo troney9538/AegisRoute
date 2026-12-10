@@ -508,10 +508,21 @@ int main()
           "Reserve route passes emergency policy");
     check(!evaluation.evaluate(four_reserve->route, now + 1s, age).approved(),
           "Reserve route remains denied by normal policy");
+    check(!evaluation.evaluate(four_reserve->route, now + 1s, age,
+                               static_cast<RouteOperatingMode>(99)).approved(),
+          "Policy denies a reserve route with an unknown operating mode");
     check(!allocator.select(evaluation, now + 31s, age, 4, {}, emergency),
           "Stale reserve health fails closed");
     check(!allocator.select(evaluation, now + 1s, age, 4, {}, static_cast<RouteOperatingMode>(99)),
           "Unknown operating mode fails closed");
+    const auto without_e = allocator.select(
+        evaluation, now + 1s, age, 3, {}, emergency, {"E1"});
+    check(without_e && contains(without_e->route, "F1") &&
+              !contains(without_e->route, "E1"),
+          "Controller exclusion leaves an eligible reserve candidate");
+    check(!allocator.select(evaluation, now + 1s, age, 4, {}, emergency, {"E1"}),
+          "Excluded reserve cannot satisfy four-hop recovery");
+
     inventory.generation = 5;
     for (auto& relay : inventory.relays) {
         if (relay.domain == RelayDomain::E) relay.state = RelayAdministrativeState::quarantined;

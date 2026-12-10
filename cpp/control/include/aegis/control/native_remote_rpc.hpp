@@ -4,23 +4,58 @@
 #include <aegis/control/native_credential_wire.hpp>
 #include <aegis/control/native_route_trust_files.hpp>
 namespace aegis::control::remote {
-struct Request {std::uint8_t operation{1};
-ExtensionGrantDirection direction{};
-std::uint8_t hops{};
-Nonce nonce{};
+// Operations 1 and 2 retain their deployed wire format.
+inline constexpr std::uint8_t open_http_transaction = 3;
+inline constexpr std::uint8_t fetch_http_terminal = 4;
+inline constexpr std::uint8_t open_http_return = 5;
+
+struct Request {
+    std::uint8_t operation{1};
+    ExtensionGrantDirection direction{};
+    std::uint8_t hops{};
+    Nonce nonce{};
+    Nonce transaction_id{};
 };
-inline Bytes encode_request(const Request& request){
-    Bytes bytes{request.operation,static_cast<std::uint8_t>(request.direction),request.hops};
-    bytes.insert(bytes.end(),request.nonce.begin(),request.nonce.end());
+
+inline bool uses_http_transaction(std::uint8_t operation) {
+    return operation == open_http_transaction ||
+           operation == fetch_http_terminal ||
+           operation == open_http_return;
+}
+
+inline Bytes encode_request(const Request& request) {
+    const bool correlated = uses_http_transaction(request.operation);
+    require(correlated ? request.transaction_id != Nonce{}
+                       : request.transaction_id == Nonce{},
+            "invalid remote transaction ID");
+
+    Bytes bytes{request.operation, static_cast<std::uint8_t>(request.direction),
+                request.hops};
+    bytes.insert(bytes.end(), request.nonce.begin(), request.nonce.end());
+    if (correlated) {
+        bytes.insert(bytes.end(), request.transaction_id.begin(),
+                     request.transaction_id.end());
+    }
     return bytes;
 }
-inline Request decode_request(const Bytes& bytes){
-    require(bytes.size()==35,"invalid remote request size");
+
+inline Request decode_request(const Bytes& bytes) {
+    constexpr auto legacy_size = 3 + Nonce{}.size();
+    require(!bytes.empty(), "invalid remote request size");
+    const bool correlated = uses_http_transaction(bytes[0]);
+    require(bytes.size() == legacy_size + (correlated ? Nonce{}.size() : 0),
+            "invalid remote request size");
+
     Request value;
-    value.operation=bytes[0];
-    value.direction=static_cast<ExtensionGrantDirection>(bytes[1]);
-    value.hops=bytes[2];
-    std::copy(bytes.begin()+3,bytes.end(),value.nonce.begin());
+    value.operation = bytes[0];
+    value.direction = static_cast<ExtensionGrantDirection>(bytes[1]);
+    value.hops = bytes[2];
+    std::copy_n(bytes.begin() + 3, value.nonce.size(), value.nonce.begin());
+    if (correlated) {
+        std::copy_n(bytes.begin() + legacy_size, value.transaction_id.size(),
+                    value.transaction_id.begin());
+        require(value.transaction_id != Nonce{}, "invalid remote transaction ID");
+    }
     return value;
 }
 inline void text(Bytes& bytes,const std::string& value){

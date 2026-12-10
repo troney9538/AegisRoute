@@ -971,6 +971,11 @@ establish_native_terminal_session(
 
     const auto& binding = selector.authorization.binding;
 
+    if (selector.ownership.initiator_id == "aegisroute-destination" &&
+        binding.direction != aegis::control::ExtensionGrantDirection::return_path) {
+        return false;
+    }
+
     const auto initiator =
         resolve(selector.ownership.initiator_id);
 

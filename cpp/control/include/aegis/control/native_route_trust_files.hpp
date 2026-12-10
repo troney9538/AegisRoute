@@ -63,6 +63,11 @@ using NativeTrustObserve = std::function<bool(const SignedNativeTrustSnapshot&,c
                 return std::nullopt;
             // A valid signed revocation advances replay state before authorization fails.
             if(observe && !observe(snapshot,wire))return std::nullopt;
+            // The private destination may initiate only a return circuit.
+            if (initiator == "aegisroute-destination" &&
+                direction != ExtensionGrantDirection::return_path) {
+                return std::nullopt;
+            }
             const auto owner=resolver.resolve(initiator,now);
             if(!owner || !same_native_credential_keys(owner->initiator_keys,initiator_keys))return std::nullopt;
             result.relays.push_back(owner->relay_trust);

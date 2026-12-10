@@ -128,3 +128,17 @@ if(BUILD_TESTING)
     )
     add_test(NAME aegis-native-session-dispatch-test COMMAND aegis-native-session-dispatch-test)
 endif()
+
+if(BUILD_TESTING)
+    find_package(OpenSSL REQUIRED COMPONENTS SSL)
+    find_package(Threads REQUIRED)
+    add_executable(aegis-native-http-managed-peer tests/native_http_managed_peer.cpp)
+    target_compile_features(aegis-native-http-managed-peer PRIVATE cxx_std_23)
+    target_compile_options(aegis-native-http-managed-peer PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    target_include_directories(aegis-native-http-managed-peer PRIVATE
+        "${PROJECT_SOURCE_DIR}/cpp/trust/include"
+        "${PROJECT_SOURCE_DIR}/cpp/relay/src")
+    target_link_libraries(aegis-native-http-managed-peer PRIVATE
+        AegisRoute::Control AegisRoute::Crypto AegisRoute::Protocol
+        AegisRoute::Persistence OpenSSL::SSL Threads::Threads)
+endif()
