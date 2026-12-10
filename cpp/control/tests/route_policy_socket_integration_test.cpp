@@ -420,7 +420,8 @@ bool check(
 
 bool check_reserve_socket(const std::string& path, const std::string& window_path)
 {
-    const auto route = protocol::encode_request({"relayA", "relayB", "relayC", "relayE"});
+    const std::vector<std::string> relays{"relayA", "relayB", "relayC", "relayE"};
+    const auto route = protocol::encode_request(relays);
     std::vector<std::uint8_t> request(reserve_route_request.begin(), reserve_route_request.end());
     request.insert(request.end(), {0, 0, 0, 0, 0, 0, 0, 1});
     request.insert(request.end(), route.begin(), route.end());
@@ -435,6 +436,18 @@ bool check_reserve_socket(const std::string& path, const std::string& window_pat
     };
     const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count());
+    const ControllerPolicyClient client(path);
+    const auto check_approval = [&](const char* label, std::uint64_t generation,
+                                    std::uint64_t client_time,
+                                    std::optional<ReserveRouteApproval> expected) {
+        const auto approval = client.approve_reserve(relays, generation, client_time);
+        const bool matched = expected
+            ? approval && approval->inventory_generation == expected->inventory_generation &&
+              approval->expires_at == expected->expires_at
+            : !approval;
+        std::printf("%s: %s\n", matched ? "PASS" : "FAIL", label);
+        return matched;
+    };
     const auto write_window = [&](std::uint64_t expires_at) {
         std::ofstream file(window_path, std::ios::trunc);
         file << "version=1\ninventory_generation=1\nissued_at=" << now - 1
@@ -444,17 +457,27 @@ bool check_reserve_socket(const std::string& path, const std::string& window_pat
     };
 
     bool passed = check_reply("reserve denied without a window", request, std::nullopt);
+    passed = check_approval("reserve client rejects Policy denial", 1, now, std::nullopt) &&
+             passed;
     const auto expires = now + 50;
     if (!write_window(expires))
         return false;
     passed = check_reply("reserve authorized for current generation and expiry", request,
                          ReserveRouteApproval{1, expires}) && passed;
+    passed = check_approval("reserve client accepts generation and expiry", 1, now,
+                            ReserveRouteApproval{1, expires}) && passed;
+    passed = check_approval("reserve client rejects deadline at local expiry", 1, expires,
+                            std::nullopt) && passed;
+    passed = check_approval("reserve client rejects approval beyond local 300-second bound", 1,
+                            expires - 301, std::nullopt) && passed;
     passed = check("ordinary AGP2 still rejects E/F with reserve window open",
                    path, route, 2, RouteDecision::relay_not_eligible) && passed;
     auto stale_generation = request;
     stale_generation[15] = 2;
     passed = check_reply("reserve denied for mismatched generation",
                          stale_generation, std::nullopt) && passed;
+    passed = check_approval("reserve client rejects request for mismatched generation", 2, now,
+                            std::nullopt) && passed;
     if (!write_window(now))
         return false;
     passed = check_reply("reserve denied at expiry", request, std::nullopt) && passed;

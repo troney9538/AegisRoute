@@ -2,6 +2,7 @@
 #include "native_issuer_keys.hpp"
 #include "native_route_inputs.hpp"
 #include <aegis/control/native_controller_sessions.hpp>
+#include <optional>
 
 namespace aegis::controller {
 inline constexpr char native_issuer_replay_schema[]=R"SQL(
@@ -44,32 +45,52 @@ public:
         }catch(...){return false;}
     }
     [[nodiscard]] bool enroll(const control::NativeCredentialIpcSession& owner,std::uint64_t expires) {
+        const auto direction = owner.direction == control::ExtensionGrantDirection::outbound
+            ? control::CircuitDirection::forward : control::CircuitDirection::return_path;
+        if (const auto allocation = lifecycle_.native_allocation(owner.session_id, direction);
+            allocation && allocation->reserve_approval) {
+            return false;
+        }
         const auto now=control::native_credential_time();
         for(auto i=enrolled_.begin();i!=enrolled_.end();) {
             if(i->second<=now)i=enrolled_.erase(i);else ++i;
         }
         const auto key=std::make_pair(owner.session_id,owner.direction);
         if(enrolled_.contains(key))return true;
-        if(!authorize(owner,expires))return false;
-        if(!sessions_.enroll(owner,expires,[this,owner,expires]{return authorize(owner,expires);},
+        if(!revalidate_authenticated(owner,expires))return false;
+        if(!sessions_.enroll(owner,expires,[this,owner,expires]{return revalidate_authenticated(owner,expires);},
             [this,owner,expires](const auto& nonce,control::NativeCredentialSet& output){
                 return issue_authenticated(owner,expires,nonce,output,nullptr);
             }))return false;
         enrolled_[key]=expires;return true;
     }
+    [[nodiscard]] bool revalidate_authenticated(
+            const control::NativeCredentialIpcSession& owner, std::uint64_t expires) {
+        return resolve(owner, expires).has_value();
+    }
     // Internal service boundary only. Remote callers must already have a
     // confirmed encrypted channel and a pinned, currently authorized identity.
     [[nodiscard]] bool issue_authenticated(const control::NativeCredentialIpcSession& owner,std::uint64_t expires,
             const std::array<std::uint8_t,32>& nonce,control::NativeCredentialSet& output,
-            control::NativeRouteTrustFiles* released_trust){
+            control::NativeRouteTrustFiles* released_trust,
+            std::optional<std::uint64_t> signing_deadline = std::nullopt){
         const auto trust=resolve(owner,expires);if(!trust)return false;
         control::NativeCredentialSet set;
         const auto direction=owner.direction==control::ExtensionGrantDirection::outbound?
             control::CircuitDirection::forward:control::CircuitDirection::return_path;
+        const auto allocation = lifecycle_.native_allocation(owner.session_id, direction);
+        if (!allocation) return false;
+        if (signing_deadline || allocation->reserve_approval) {
+            signing_deadline = std::min({signing_deadline.value_or(expires), expires, trust->expires_at});
+            if (allocation->reserve_approval) {
+                signing_deadline = std::min(*signing_deadline, allocation->reserve_approval->expires_at);
+            }
+        }
         if(!control::issue_owned_native_credentials(lifecycle_,owner.session_id,direction,inputs_.evaluation(),policy_,
             trust->relays,trust->terminal,owner.initiator_id,owner.initiator_keys,false,
-            keys_.allocation_ed,keys_.allocation_pq,keys_.grant_ed,keys_.grant_pq,set))return false;
-        const auto final_trust=resolve(owner,expires);if(!final_trust)return false;
+            keys_.allocation_ed,keys_.allocation_pq,keys_.grant_ed,keys_.grant_pq,set,signing_deadline))return false;
+        const auto final_trust=resolve(owner,expires);
+        if (!final_trust || (signing_deadline && final_trust->expires_at < *signing_deadline)) return false;
         set.expires_at=std::min({set.expires_at,expires,trust->expires_at,final_trust->expires_at});set.delivery_nonce=nonce;
         if(set.expires_at<=control::native_credential_time() ||
             !control::sign_native_credential_set(set,keys_.allocation_ed,keys_.allocation_pq) ||
@@ -109,13 +130,18 @@ private:
     std::optional<control::NativeRouteTrustFiles> resolve(const control::NativeCredentialIpcSession& owner,std::uint64_t expires) {
         using namespace control;
         crypto::HybridPublicKeys current{};
-        if(storage_failed_ || !client_current_(owner) || expires<=control::native_credential_time() || !inputs_.current() || !keys_.current() ||
+        const auto now = native_credential_time();
+        if(storage_failed_ || now==0 || expires<=now ||
+            (owner.direction!=ExtensionGrantDirection::outbound && owner.direction!=ExtensionGrantDirection::return_path) ||
+            !client_current_(owner) || !inputs_.current() || !keys_.current() ||
             !read_native_authority_pin(authority_pin_,current) || !same_native_credential_keys(current,authority_))return std::nullopt;
         const auto direction=owner.direction==ExtensionGrantDirection::outbound?CircuitDirection::forward:CircuitDirection::return_path;
         const auto allocation=lifecycle_.native_allocation(owner.session_id,direction);
         if(!allocation || allocation->selection.inventory_generation!=inputs_.evaluation().inventory_generation() ||
-            !policy_.approve(allocation->selection.route.relay_ids) ||
-            !inputs_.evaluation().evaluate(allocation->selection.route,std::chrono::steady_clock::now(),std::chrono::seconds(30)).approved())return std::nullopt;
+            (allocation->reserve_approval && owner.authorized_uid!=static_cast<uid_t>(-1)) ||
+            !allocation->policy_approved(policy_,now) ||
+            !inputs_.evaluation().evaluate(allocation->selection.route,std::chrono::steady_clock::now(),
+                std::chrono::seconds(30),allocation->operating_mode()).approved())return std::nullopt;
         auto result=read_native_route_trust_files(snapshots_,authority_,allocation->selection.route.relay_ids,
             allocation->selection.inventory_generation,owner.initiator_id,owner.initiator_keys,owner.direction,false,
             [this](const auto& snapshot,const auto& wire){return observe(snapshot,wire);});
@@ -128,7 +154,6 @@ private:
         }
         return result;
     }
-    bool authorize(const control::NativeCredentialIpcSession& owner,std::uint64_t expires) { return resolve(owner,expires).has_value(); }
     control::ControllerCircuitLifecycle& lifecycle_;
     NativeRouteInputs& inputs_;
     const control::ControllerPolicyClient& policy_;

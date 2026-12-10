@@ -1,14 +1,17 @@
 #pragma once
 
+#include <aegis/control/reserve_route_policy.hpp>
 #include <aegis/control/route_policy.hpp>
 #include <aegis/control/route_protocol_v2.hpp>
 
+#include <algorithm>
 #include <array>
 #include <vector>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <string>
 
 #include <fcntl.h>
@@ -30,102 +33,57 @@ public:
     [[nodiscard]] bool approve(
         const std::vector<std::string>& relays) const
     {
-        const auto request = protocol::encode_request(relays);
-
-        if (request.empty() ||
-            socket_path_.empty() ||
-            socket_path_[0] != '/' ||
-            socket_path_.size() >= sizeof(sockaddr_un::sun_path)) {
-            return false;
-        }
-
-        const int fd = ::socket(
-            AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-
-        if (fd < 0)
-            return false;
-
-        struct Guard {
-            int fd;
-            ~Guard() { ::close(fd); }
-        } guard{fd};
-
-        sockaddr_un address{};
-        address.sun_family = AF_UNIX;
-        std::memcpy(
-            address.sun_path,
-            socket_path_.c_str(),
-            socket_path_.size() + 1);
-
-        const int connected = ::connect(
-            fd,
-            reinterpret_cast<sockaddr*>(&address),
-            sizeof(address));
-
-        if (connected != 0 && errno != EINPROGRESS)
-            return false;
-
-        if (!wait_for(fd, POLLOUT))
-            return false;
-
-        int socket_error = 0;
-        socklen_t error_size = sizeof(socket_error);
-
-        if (::getsockopt(
-                fd, SOL_SOCKET, SO_ERROR,
-                &socket_error, &error_size) != 0 ||
-            socket_error != 0) {
-            return false;
-        }
-
-        // Transport peer UID check, not full service authentication.
-        struct ucred peer{};
-        socklen_t peer_size = sizeof(peer);
-
-        if (::getsockopt(
-                fd, SOL_SOCKET, SO_PEERCRED,
-                &peer, &peer_size) != 0 ||
-            peer_size != sizeof(peer) ||
-            peer.uid != 10001) {
-            return false;
-        }
-
-        if (!transfer(
-                fd,
-                const_cast<std::uint8_t*>(request.data()),
-                request.size(),
-                true)) {
-            return false;
-        }
-
-        if (::shutdown(fd, SHUT_WR) != 0)
-            return false;
-
+        auto request = protocol::encode_request(relays);
         std::array<std::uint8_t, 8> response{};
-
-        if (!transfer(
-                fd, response.data(), response.size(), false)) {
-            return false;
-        }
-
         std::uint8_t decision = 255;
 
-        if (!protocol::decode_response(response, decision))
-            return false;
+        return exchange(request, response) &&
+               protocol::decode_response(response, decision) &&
+               decision == static_cast<std::uint8_t>(RouteDecision::approved);
+    }
 
-        // Reject trailing response bytes and require EOF.
-        if (!wait_for(fd, POLLIN))
-            return false;
+    [[nodiscard]] std::optional<ReserveRouteApproval> approve_reserve(
+        const std::vector<std::string>& relays,
+        std::uint64_t generation,
+        std::uint64_t now_unix) const
+    {
+        if (generation == 0 || now_unix == 0)
+            return std::nullopt;
 
-        std::uint8_t extra{};
-        const auto n = ::recv(
-            fd, &extra, 1, MSG_DONTWAIT);
+        const auto route = protocol::encode_request(relays);
+        if (route.empty())
+            return std::nullopt;
 
-        if (n != 0)
-            return false;
+        constexpr std::size_t generation_offset = reserve_route_request.size();
+        constexpr std::size_t integer_size = 8;
+        constexpr std::size_t route_offset = generation_offset + integer_size;
+        std::vector<std::uint8_t> request(route_offset + route.size());
+        std::copy(reserve_route_request.begin(), reserve_route_request.end(), request.begin());
+        for (std::size_t i = 0; i < integer_size; ++i) {
+            const auto shift = (integer_size - 1 - i) * 8;
+            request[generation_offset + i] = static_cast<std::uint8_t>(generation >> shift);
+        }
+        std::copy(route.begin(), route.end(), request.begin() + route_offset);
 
-        return decision ==
-            static_cast<std::uint8_t>(RouteDecision::approved);
+        constexpr std::array<std::uint8_t, 8> approved_header{'A', 'G', 'V', 'R', 1, 0, 0, 0};
+        std::array<std::uint8_t, 24> response{};
+        if (!exchange(request, response) ||
+            !std::equal(approved_header.begin(), approved_header.end(), response.begin())) {
+            return std::nullopt;
+        }
+
+        ReserveRouteApproval approval{};
+        for (std::size_t i = 0; i < integer_size; ++i) {
+            approval.inventory_generation = (approval.inventory_generation << 8) |
+                response[approved_header.size() + i];
+            approval.expires_at = (approval.expires_at << 8) |
+                response[approved_header.size() + integer_size + i];
+        }
+        if (approval.inventory_generation != generation ||
+            approval.expires_at <= now_unix || approval.expires_at - now_unix > 300) {
+            return std::nullopt;
+        }
+        return approval;
     }
 
     [[nodiscard]] bool approve(
@@ -231,6 +189,63 @@ public:
     }
 
 private:
+    template <std::size_t ResponseSize>
+    [[nodiscard]] bool exchange(
+        std::vector<std::uint8_t>& request,
+        std::array<std::uint8_t, ResponseSize>& response) const
+    {
+        if (request.empty() ||
+            socket_path_.empty() ||
+            socket_path_[0] != '/' ||
+            socket_path_.size() >= sizeof(sockaddr_un::sun_path)) {
+            return false;
+        }
+
+        const int fd = ::socket(
+            AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0)
+            return false;
+
+        struct Guard {
+            int fd;
+            ~Guard() { ::close(fd); }
+        } guard{fd};
+
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::memcpy(address.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
+        const int connected = ::connect(
+            fd, reinterpret_cast<sockaddr*>(&address), sizeof(address));
+        if ((connected != 0 && errno != EINPROGRESS) || !wait_for(fd, POLLOUT))
+            return false;
+
+        int socket_error = 0;
+        socklen_t error_size = sizeof(socket_error);
+        if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &error_size) != 0 ||
+            socket_error != 0) {
+            return false;
+        }
+
+        // This is a local transport peer check.
+        struct ucred peer{};
+        socklen_t peer_size = sizeof(peer);
+        if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+            peer_size != sizeof(peer) || peer.uid != 10001) {
+            return false;
+        }
+
+        if (!transfer(fd, request.data(), request.size(), true) ||
+            ::shutdown(fd, SHUT_WR) != 0 ||
+            !transfer(fd, response.data(), response.size(), false) ||
+            !wait_for(fd, POLLIN)) {
+            return false;
+        }
+
+        // Require EOF immediately after the complete response.
+        std::uint8_t extra{};
+        return ::recv(fd, &extra, 1, MSG_DONTWAIT) == 0;
+    }
+
     [[nodiscard]] static bool wait_for(int fd, short events)
     {
         pollfd pfd{fd, events, 0};

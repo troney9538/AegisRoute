@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <fstream>
+#include <iterator>
 #include <thread>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -36,6 +38,51 @@ void check(bool condition, const std::string& description)
         ++failed;
         std::cerr << "FAIL: " << description << '\n';
     }
+}
+
+pid_t start_policy_fixture(const std::string& socket_path,
+                           const RouteEvaluationService& evaluation,
+                           const std::string& window_path)
+{
+    const pid_t child = ::fork();
+    if (child != 0)
+        return child;
+
+    struct sigaction action{};
+    action.sa_handler = stop_handler;
+    ::sigemptyset(&action.sa_mask);
+    ::sigaction(SIGTERM, &action, nullptr);
+
+    const auto read_reserve_window = [&] {
+        std::ifstream file(window_path);
+        const std::string contents{std::istreambuf_iterator<char>(file),
+                                   std::istreambuf_iterator<char>()};
+        return parse_reserve_authorization(contents);
+    };
+    const bool ok = serve_status_socket(socket_path, running, &evaluation,
+                                       {}, {}, {}, read_reserve_window);
+    std::_Exit(ok ? 0 : 1);
+}
+
+bool policy_fixture_ready(const std::string& socket_path)
+{
+    for (int i = 0; i < 100; ++i) {
+        struct stat st{};
+        if (::lstat(socket_path.c_str(), &st) == 0 && S_ISSOCK(st.st_mode))
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    return false;
+}
+
+void stop_policy_fixture(pid_t child, const std::string& socket_path)
+{
+    ::kill(child, SIGTERM);
+    int child_status = 0;
+    check(::waitpid(child, &child_status, 0) == child &&
+          WIFEXITED(child_status) && WEXITSTATUS(child_status) == 0,
+          "Isolated Policy listener stopped");
+    ::unlink(socket_path.c_str());
 }
 
 void exercise_owned_credentials(
@@ -132,6 +179,22 @@ void exercise_owned_credentials(
         grant_direction, trust, terminal, now),
         "Assembled set independently verifies");
 
+    if (allocation->reserve_approval) {
+        const auto deadline = allocation->reserve_approval->expires_at;
+        check(credentials.expires_at <= deadline &&
+              credentials.terminal.binding.expires_at_unix_seconds == deadline &&
+              std::all_of(credentials.intermediates.begin(), credentials.intermediates.end(),
+                  [deadline](const auto& hop) {
+                      return hop.grant.grant.expires_at_unix_seconds <= deadline &&
+                          hop.allocation.expected_binding.expires_at_unix_seconds == deadline;
+                  }),
+              "Signed reserve credentials and all hop authorizations end by the Policy deadline");
+        check(!verify_native_credential_set(
+                  credentials, session, initiator, initiator_keys,
+                  grant_direction, trust, terminal, deadline),
+              "Signed reserve credentials fail verification at the deadline");
+    }
+
     check(credentials.terminal.binding.circuit_id ==
               allocation->hop_id(route.size() - 1),
           "Assembled terminal uses actual final hop-local ID");
@@ -213,6 +276,124 @@ void exercise_owned_credentials(
           retained.signature.ed25519 == credentials.signature.ed25519 &&
           retained.signature.ml_dsa_65 == credentials.signature.ml_dsa_65,
           "Failed assembly preserves complete prior output");
+}
+
+void exercise_reserve_allocation(
+    const std::string& socket_path, const std::string& window_path,
+    RouteEvaluationService evaluation, RelayInventorySnapshot inventory,
+    const aegis::crypto::Ed25519KeyPair& grant_ed,
+    const aegis::crypto::MlDsa65KeyPair& grant_pq)
+{
+    ++inventory.generation;
+    for (auto& relay : inventory.relays) {
+        if (relay.domain == RelayDomain::D)
+            relay.state = RelayAdministrativeState::disabled;
+    }
+    for (const auto domain : {RelayDomain::E, RelayDomain::F}) {
+        const std::string id{static_cast<char>(domain), '1'};
+        const auto subnet = std::to_string(static_cast<char>(domain) - 'A' + 1);
+        inventory.relays.push_back({id, domain, "10.250." + subnet + ".11",
+                                    "fd00:" + subnet + "::11",
+                                    RelayAdministrativeState::enabled, id + "-instance-1"});
+    }
+    check(evaluation.apply_inventory(inventory, true) == InventoryApplyResult::applied,
+          "Reserve fixture applies inventory with a four-hop primary shortage");
+
+    const auto observed = std::chrono::steady_clock::now();
+    for (const auto& relay : inventory.relays) {
+        if (relay.state == RelayAdministrativeState::enabled) {
+            RelayHealthObservation health{};
+            health.relay_id = relay.relay_id;
+            health.instance_id = relay.instance_id;
+            health.status = RelayHealthStatus::healthy;
+            health.observed_at = observed;
+            check(evaluation.update_health(health), "Reserve fixture health: " + relay.relay_id);
+        }
+    }
+
+    const auto child = start_policy_fixture(socket_path, evaluation, window_path);
+    check(child > 0, "Reserve fixture starts isolated Policy");
+    if (child < 0)
+        return;
+
+    const bool ready = policy_fixture_ready(socket_path);
+    check(ready, "Reserve Policy listener ready");
+    if (ready) {
+        const ControllerPolicyClient policy{socket_path};
+        ControllerCircuitLifecycle controller;
+        constexpr auto forward = CircuitDirection::forward;
+        check(controller.create("reserve", forward), "Reserve session created");
+        check(!controller.allocate_native_initial("reserve", forward, 42001,
+                  evaluation, policy, 4, true),
+              "Reserve opt-in cannot allocate while the Policy window is absent");
+
+        const auto now = native_credential_time();
+        const auto expires = now + 45;
+        const auto write_window = [&](std::uint64_t deadline) {
+            std::ofstream window(window_path);
+            window << "version=1\ninventory_generation=" << inventory.generation
+                   << "\nissued_at=" << now << "\nexpires_at=" << deadline << '\n';
+            window.close();
+            return bool(window);
+        };
+        check(write_window(expires), "Reserve Policy window staged in the isolated fixture");
+
+        check(controller.create("primary", forward) &&
+              controller.allocate_native_initial("primary", forward, 42002,
+                  evaluation, policy, 3, true),
+              "Reserve opt-in still allocates an available primary route");
+        const auto primary = controller.native_allocation("primary", forward);
+        check(primary && !primary->reserve_approval &&
+              primary->operating_mode() == RouteOperatingMode::normal,
+              "Available primary route remains in normal operating mode");
+
+        check(!controller.allocate_native_initial("reserve", forward, 42001,
+                  evaluation, policy, 4) && !controller.native_allocation("reserve", forward),
+              "A primary shortage never authorizes reserve by default");
+        check(controller.allocate_native_initial("reserve", forward, 42001,
+                  evaluation, policy, 4, true),
+              "Explicit reserve opt-in and Policy approval close the shortage");
+        const auto allocation = controller.native_allocation("reserve", forward);
+        check(allocation && allocation->reserve_approval &&
+              allocation->reserve_approval->inventory_generation == inventory.generation &&
+              allocation->reserve_approval->expires_at == expires &&
+              allocation->operating_mode() == RouteOperatingMode::emergency,
+              "Reserve allocation retains generation and Policy expiry");
+
+        if (allocation && allocation->reserve_approval) {
+            const auto& relays = allocation->selection.route.relay_ids;
+            check(relays.size() == 4 && std::count_if(relays.begin(), relays.end(),
+                      [](const auto& id) { return id == "E1" || id == "F1"; }) == 1,
+                  "Reserve allocation consumes exactly one reserve domain");
+            check(allocation->policy_approved(policy, native_credential_time()),
+                  "Retained reserve route revalidates during its Policy window");
+            check(!allocation->policy_approved(policy, expires),
+                  "Retained reserve route cannot revalidate at its expiry");
+
+            aegis::crypto::Ed25519KeyPair allocation_ed{};
+            aegis::crypto::MlDsa65KeyPair allocation_pq{};
+            const bool keys_ready = aegis::crypto::ed25519_generate_key_pair(allocation_ed) &&
+                                    aegis::crypto::ml_dsa_65_generate_key_pair(allocation_pq);
+            check(keys_ready, "Reserve fixture allocation signing keys generated");
+            if (keys_ready) {
+                exercise_owned_credentials(controller, evaluation, policy, "reserve", forward,
+                                           false, allocation_ed, allocation_pq, grant_ed, grant_pq);
+            }
+
+            check(write_window(expires + 30), "Replacement reserve Policy window staged");
+            check(!allocation->policy_approved(policy, native_credential_time()),
+                  "A replacement window cannot revalidate an earlier reserve approval");
+            check(::unlink(window_path.c_str()) == 0, "Reserve Policy window removed");
+            check(!allocation->policy_approved(policy, native_credential_time()),
+                  "Removing the window denies retained reserve revalidation");
+            check(controller.create("reserve-after-removal", forward) &&
+                  !controller.allocate_native_initial("reserve-after-removal", forward, 42003,
+                      evaluation, policy, 4, true),
+                  "Removing the window also denies new opt-in allocations");
+        }
+    }
+    stop_policy_fixture(child, socket_path);
+    ::unlink(window_path.c_str());
 }
 
 }
@@ -398,38 +579,15 @@ int main()
     const std::string socket_path =
         std::string(directory) + "/policy.sock";
 
-    const pid_t child = ::fork();
+    const std::string window_path = std::string(directory) + "/reserve.conf";
+    const pid_t child = start_policy_fixture(socket_path, evaluation, window_path);
 
     if (child < 0) {
         ::rmdir(directory);
         return EXIT_FAILURE;
     }
 
-    if (child == 0) {
-        struct sigaction action{};
-        action.sa_handler = stop_handler;
-        ::sigemptyset(&action.sa_mask);
-        ::sigaction(SIGTERM, &action, nullptr);
-
-        const bool ok = serve_status_socket(
-            socket_path, running, &evaluation);
-
-        std::_Exit(ok ? 0 : 1);
-    }
-
-    bool ready = false;
-
-    for (int i = 0; i < 100; ++i) {
-        struct stat st{};
-
-        if (::lstat(socket_path.c_str(), &st) == 0 &&
-            S_ISSOCK(st.st_mode)) {
-            ready = true;
-            break;
-        }
-
-        std::this_thread::sleep_for(milliseconds{20});
-    }
+    const bool ready = policy_fixture_ready(socket_path);
 
     check(ready, "Isolated Policy listener ready");
 
@@ -1290,16 +1448,8 @@ int main()
               "Verified replacement activates after retry");
     }
 
-    ::kill(child, SIGTERM);
-
-    int child_status = 0;
-
-    check(::waitpid(child, &child_status, 0) == child &&
-          WIFEXITED(child_status) &&
-          WEXITSTATUS(child_status) == 0,
-          "Isolated Policy listener stopped");
-
-    ::unlink(socket_path.c_str());
+    stop_policy_fixture(child, socket_path);
+    exercise_reserve_allocation(socket_path, window_path, evaluation, inventory, ed, pq);
     ::rmdir(directory);
 
     std::cout << "\nPassed: " << passed

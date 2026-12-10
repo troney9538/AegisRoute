@@ -25,7 +25,8 @@ derive_native_extension_binding(
     bool use_ipv6,
     std::chrono::steady_clock::time_point now,
     std::chrono::milliseconds maximum_age,
-    std::uint64_t next_circuit_id = 0)
+    std::uint64_t next_circuit_id = 0,
+    RouteOperatingMode mode = RouteOperatingMode::normal)
 {
     const auto& route = allocation.route;
 
@@ -45,7 +46,7 @@ derive_native_extension_binding(
 
     if (!policy.evaluate(
             route, now, maximum_age,
-            RouteOperatingMode::normal).approved()) {
+            mode).approved()) {
         return std::nullopt;
     }
 
@@ -103,7 +104,9 @@ issue_native_extension_grant(
     const crypto::Ed25519PrivateKey& ed25519,
     const crypto::MlDsa65PrivateKey& ml_dsa,
     SignedExtensionGrantV1& output,
-    std::uint64_t next_circuit_id = 0)
+    std::uint64_t next_circuit_id = 0,
+    RouteOperatingMode mode = RouteOperatingMode::normal,
+    std::uint64_t signing_deadline = std::numeric_limits<std::uint64_t>::max())
 {
     const auto binding = derive_native_extension_binding(
         policy,
@@ -115,7 +118,8 @@ issue_native_extension_grant(
         use_ipv6,
         std::chrono::steady_clock::now(),
         std::chrono::seconds{30},
-        next_circuit_id);
+        next_circuit_id,
+        mode);
 
     if (!binding) {
         return false;
@@ -140,7 +144,9 @@ issue_native_extension_grant(
     SignedExtensionGrantV1 candidate{};
 
     candidate.grant = *binding;
-    candidate.grant.expires_at_unix_seconds = unix_now + 15;
+    candidate.grant.expires_at_unix_seconds = std::min(unix_now + 15, signing_deadline);
+    if (candidate.grant.expires_at_unix_seconds <= unix_now)
+        return false;
 
     if (!sign_extension_grant_v1(
             candidate.grant,

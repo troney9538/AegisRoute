@@ -1,6 +1,6 @@
 # Reserve route admission
 
-Policy has a separate local operation for reserve routes. AGP1, AGP2, and existing grant requests retain normal-mode admission. The reserve operation is scoped to the existing local, service-UID-checked Policy socket. Controller allocation and credential issuance still need to consume and revalidate the reserve decision before E/F can carry traffic.
+Policy has a separate local operation for reserve routes. AGP1, AGP2, and existing grant requests retain normal-mode admission. The reserve operation is scoped to the existing local, service-UID-checked Policy socket.
 
 ## Authorization window
 
@@ -29,4 +29,10 @@ The root publication config can opt into additional pins with `reserve_relay_cou
 
 Run `aegis-reserve-route-policy-test` for time, generation, health and domain checks. Run `aegis-reserve-policy-socket-integration-test` as UID 10001 for the local Policy wire and revocation checks. Re-run the existing Policy socket integration in normal mode.
 
-Before live E/F use, bind a current Policy decision to the retained Controller allocation and its direction. Recheck it before each credential or terminal release and cap each signed credential at the approved expiry. Live E/F also needs signed inventory and health, continuity of Trust publication counters, and trusted entry and terminal transport mappings. Emergency TLS admission remains a separate policy decision.
+## Controller admission
+
+`AEGIS_NATIVE_REMOTE_RESERVE=1` is an explicit Controller service setting that requires native remote control. With the setting absent, the Controller allocates only from primary domains. With it enabled, an authenticated transaction can request reserve admission when the Controller cannot select an eligible normal route. Policy independently validates the shortage and the exact route. Legacy remote allocation and local enrollment use normal admission.
+
+The Controller retains the approved generation and expiry with the direction's allocation and rechecks the approval during issuance and boundary delivery. Signed grants, allocation contexts and terminal authorizations end by the approved deadline. An independent return tied to a reserve parent must also pass the parent's current authorization check, even when the return uses a primary route. Give each newly issued window a unique generation-and-expiry pair. Removing the window denies new issuance and delivery. Previously issued credentials remain subject to their signed expiry and existing retirement checks.
+
+Run `aegis-native-controller-positive-test` as UID 10001 to exercise reserve selection, signed expiry and revalidation under an isolated Policy socket. Live E/F deployment also needs signed inventory and health, Trust publication counter continuity, and trusted entry and terminal transport mappings. Emergency TLS admission remains a separate policy decision.

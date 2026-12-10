@@ -205,6 +205,11 @@ int main()
         std::cerr<<"AEGIS_NATIVE_REMOTE_CONTROL must be explicit 1 when configured\n";return EXIT_FAILURE;
     }
     const bool remote_requested=remote_setting!=nullptr;
+    const char* reserve_setting = std::getenv("AEGIS_NATIVE_REMOTE_RESERVE");
+    if (reserve_setting && (!remote_requested || std::string_view{reserve_setting} != "1")) {
+        std::cerr << "AEGIS_NATIVE_REMOTE_RESERVE requires native remote control and explicit 1\n";
+        return EXIT_FAILURE;
+    }
     const char* session_allocation = std::getenv("AEGIS_NATIVE_SESSION_ALLOCATION");
     std::unique_ptr<aegis::controller::NativeCredentialIssuer> credential_issuer;
     const char* issuer_configuration=std::getenv("AEGIS_NATIVE_ISSUER_CONFIG");
@@ -265,7 +270,8 @@ int main()
     std::unique_ptr<aegis::controller::NativeRemoteRuntime> remote_runtime;
     if(remote_requested){
         if(!credential_issuer || !route_inputs){std::cerr<<"Remote control requires initialized issuer and route inputs\n";return EXIT_FAILURE;}
-        remote_runtime=std::make_unique<aegis::controller::NativeRemoteRuntime>(circuit_lifecycle,*route_inputs,policy_client,*credential_issuer);
+        remote_runtime=std::make_unique<aegis::controller::NativeRemoteRuntime>(
+            circuit_lifecycle,*route_inputs,policy_client,*credential_issuer,reserve_setting != nullptr);
         if(!remote_runtime->initialize()){std::cerr<<"Remote control lab listener initialization failed\n";return EXIT_FAILURE;}
         std::cout<<"Native encrypted remote control: enabled on lab port 17203; no VPN data plane activation\n";
     }

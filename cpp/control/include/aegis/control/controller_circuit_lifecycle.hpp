@@ -8,6 +8,7 @@
 #include <aegis/control/native_grant_issuer.hpp>
 #include <aegis/control/native_allocation_context.hpp>
 #include <aegis/control/native_initiator_binding.hpp>
+#include <aegis/control/reserve_route_policy.hpp>
 #include <optional>
 
 #include <cstdint>
@@ -62,6 +63,36 @@ public:
         std::uint64_t circuit_id{};
 
         std::vector<std::uint64_t> hop_circuit_ids{};
+        std::optional<ReserveRouteApproval> reserve_approval{};
+
+        [[nodiscard]] RouteOperatingMode operating_mode() const noexcept
+        {
+            return reserve_approval ? RouteOperatingMode::emergency : RouteOperatingMode::normal;
+        }
+
+        [[nodiscard]] bool policy_approved(
+            const ControllerPolicyClient& policy, std::uint64_t now) const
+        {
+            if (!reserve_approval)
+                return policy.approve(selection.route.relay_ids);
+
+            if (now == 0 || reserve_approval->expires_at <= now ||
+                reserve_approval->inventory_generation != selection.inventory_generation)
+                return false;
+
+            const auto current = policy.approve_reserve(
+                selection.route.relay_ids, selection.inventory_generation, now);
+            return current && current->inventory_generation == reserve_approval->inventory_generation &&
+                current->expires_at == reserve_approval->expires_at;
+        }
+
+        [[nodiscard]] std::uint64_t cap_expiry(
+            std::uint64_t expires_at, std::optional<std::uint64_t> signing_deadline) const noexcept
+        {
+            if (reserve_approval)
+                expires_at = std::min(expires_at, reserve_approval->expires_at);
+            return signing_deadline ? std::min(expires_at, *signing_deadline) : expires_at;
+        }
 
         [[nodiscard]] std::uint64_t
         hop_id(std::size_t hop) const noexcept
@@ -79,7 +110,8 @@ public:
         std::uint64_t circuit_id,
         const RouteEvaluationService& evaluation,
         const ControllerPolicyClient& policy,
-        std::size_t hop_count)
+        std::size_t hop_count,
+        bool allow_reserve = false)
     {
         if (session_id.empty() || circuit_id == 0 ||
             (direction != CircuitDirection::forward &&
@@ -113,14 +145,36 @@ public:
 
         AdaptiveRouteAllocator allocator{};
 
+        const auto steady_now = std::chrono::steady_clock::now();
+        constexpr auto health_age = std::chrono::seconds{30};
         auto selection = allocator.select(
             evaluation,
-            std::chrono::steady_clock::now(),
-            std::chrono::seconds{30},
+            steady_now,
+            health_age,
             hop_count,
             occupied,
             RouteOperatingMode::normal,
             quarantined_relays_);
+
+        std::optional<ReserveRouteApproval> reserve_approval;
+        if (!selection && allow_reserve) {
+            selection = allocator.select(
+                evaluation, steady_now, health_age, hop_count, occupied,
+                RouteOperatingMode::emergency, quarantined_relays_);
+            if (!selection ||
+                evaluation.evaluate(selection->route, steady_now, health_age).approved())
+                return false;
+
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+            if (seconds <= 0)
+                return false;
+            reserve_approval = policy.approve_reserve(
+                selection->route.relay_ids, selection->inventory_generation,
+                static_cast<std::uint64_t>(seconds));
+            if (!reserve_approval)
+                return false;
+        }
 
         if (!selection) {
             return false;
@@ -167,17 +221,17 @@ public:
             hop_ids.push_back(candidate);
         }
 
-        if (!bind_policy_approved_initial_route(
-                session_id,
-                direction,
-                selection->route.relay_ids,
-                policy)) {
+        const auto& route = selection->route.relay_ids;
+        const bool bound = reserve_approval
+            ? valid_controller_route(route) && bind_route(session_id, direction, route)
+            : bind_policy_approved_initial_route(session_id, direction, route, policy);
+        if (!bound) {
             return false;
         }
 
         native_allocations_.emplace(
             key, NativeAllocation{
-                *selection, circuit_id, hop_ids});
+                *selection, circuit_id, hop_ids, reserve_approval});
 
         used_native_circuit_ids_.insert(
             hop_ids.begin(), hop_ids.end());
@@ -240,7 +294,8 @@ public:
         const crypto::Ed25519PrivateKey& allocation_ed25519,
         const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
         SignedNativeAllocationContext& allocation_output,
-        NativeInitiatorBinding& initiator_output) const
+        NativeInitiatorBinding& initiator_output,
+        std::optional<std::uint64_t> signing_deadline = std::nullopt) const
     {
         SignedNativeAllocationContext allocation_context{};
 
@@ -253,7 +308,8 @@ public:
                 use_ipv6,
                 allocation_ed25519,
                 allocation_ml_dsa,
-                allocation_context)) {
+                allocation_context,
+                signing_deadline)) {
             return false;
         }
 
@@ -302,7 +358,8 @@ public:
         const crypto::Ed25519PrivateKey& allocation_ed25519,
         const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
         SignedNativeTerminalAuthorization& authorization,
-        NativeTerminalInitiatorBinding& ownership) const
+        NativeTerminalInitiatorBinding& ownership,
+        std::optional<std::uint64_t> signing_deadline = std::nullopt) const
     {
         SignedNativeTerminalAuthorization candidate_auth{};
 
@@ -314,7 +371,8 @@ public:
                 boundary_context,
                 allocation_ed25519,
                 allocation_ml_dsa,
-                candidate_auth)) {
+                candidate_auth,
+                signing_deadline)) {
             return false;
         }
 
@@ -388,7 +446,8 @@ public:
         const NativeTerminalTrustContext& boundary_context,
         const crypto::Ed25519PrivateKey& allocation_ed25519,
         const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
-        SignedNativeTerminalAuthorization& output) const
+        SignedNativeTerminalAuthorization& output,
+        std::optional<std::uint64_t> signing_deadline = std::nullopt) const
     {
         if (direction != CircuitDirection::forward &&
             direction != CircuitDirection::return_path) {
@@ -424,7 +483,7 @@ public:
                 route,
                 steady_now,
                 std::chrono::seconds{30},
-                RouteOperatingMode::normal).approved()) {
+                allocation->operating_mode()).approved()) {
             return false;
         }
 
@@ -511,7 +570,9 @@ public:
         binding.boundary_port =
             boundary_context.boundary_port;
 
-        binding.expires_at_unix_seconds = now + 60;
+        binding.expires_at_unix_seconds = allocation->cap_expiry(now + 60, signing_deadline);
+        if (binding.expires_at_unix_seconds <= now)
+            return false;
 
         SignedNativeTerminalAuthorization candidate{};
 
@@ -549,7 +610,8 @@ public:
         bool use_ipv6,
         const crypto::Ed25519PrivateKey& allocation_ed25519,
         const crypto::MlDsa65PrivateKey& allocation_ml_dsa,
-        SignedNativeAllocationContext& output) const
+        SignedNativeAllocationContext& output,
+        std::optional<std::uint64_t> signing_deadline = std::nullopt) const
     {
         const auto allocation =
             native_allocation(session_id, direction);
@@ -578,7 +640,8 @@ public:
             use_ipv6,
             std::chrono::steady_clock::now(),
             std::chrono::seconds{30},
-            allocation->hop_id(hop + 1));
+            allocation->hop_id(hop + 1),
+            allocation->operating_mode());
 
         if (!binding) {
             return false;
@@ -600,7 +663,9 @@ public:
             return false;
         }
 
-        binding->expires_at_unix_seconds = now + 60;
+        binding->expires_at_unix_seconds = allocation->cap_expiry(now + 60, signing_deadline);
+        if (binding->expires_at_unix_seconds <= now)
+            return false;
 
         return sign_native_allocation_context(
             *binding,
@@ -618,7 +683,8 @@ public:
         bool use_ipv6,
         const crypto::Ed25519PrivateKey& ed25519,
         const crypto::MlDsa65PrivateKey& ml_dsa,
-        SignedExtensionGrantV1& output) const
+        SignedExtensionGrantV1& output,
+        std::optional<std::uint64_t> signing_deadline = std::nullopt) const
     {
         const auto allocation =
             native_allocation(session_id, direction);
@@ -643,7 +709,9 @@ public:
             ed25519,
             ml_dsa,
             output,
-            allocation->hop_id(hop + 1));
+            allocation->hop_id(hop + 1),
+            allocation->operating_mode(),
+            allocation->cap_expiry(std::numeric_limits<std::uint64_t>::max(), signing_deadline));
     }
 
     [[nodiscard]] bool create(

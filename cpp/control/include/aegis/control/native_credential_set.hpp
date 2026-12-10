@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -361,7 +362,8 @@ struct NativeCredentialSet {
     const crypto::MlDsa65PrivateKey& allocation_pq,
     const crypto::Ed25519PrivateKey& grant_ed,
     const crypto::MlDsa65PrivateKey& grant_pq,
-    NativeCredentialSet& output)
+    NativeCredentialSet& output,
+    std::optional<std::uint64_t> signing_deadline = std::nullopt)
 {
     if (!native_credential_identifier(authenticated_session) ||
         !native_credential_identifier(authenticated_initiator) ||
@@ -376,11 +378,22 @@ struct NativeCredentialSet {
     if (!allocation)
         return false;
 
+    const auto now = native_credential_time();
+    const auto& approval = allocation->reserve_approval;
+    if (approval) {
+        signing_deadline = std::min(
+            signing_deadline.value_or(approval->expires_at), approval->expires_at);
+    }
+    const auto mode = allocation->operating_mode();
     const auto& route = allocation->selection.route.relay_ids;
-    if (route.size() < 3 || route.size() > 4 ||
+    if (now == 0 || (signing_deadline && *signing_deadline <= now) ||
+        route.size() < 3 || route.size() > 4 ||
         trusted.size() != route.size() ||
         allocation->hop_circuit_ids.size() != route.size() ||
-        !policy.approve(route)) {
+        allocation->selection.inventory_generation != evaluation.inventory_generation() ||
+        !allocation->policy_approved(policy, now) ||
+        !evaluation.evaluate(allocation->selection.route, std::chrono::steady_clock::now(),
+                             std::chrono::seconds(30), mode).approved()) {
         return false;
     }
 
@@ -393,7 +406,7 @@ struct NativeCredentialSet {
         : ExtensionGrantDirection::return_path;
     candidate.inventory_generation =
         allocation->selection.inventory_generation;
-    candidate.expires_at = std::numeric_limits<std::uint64_t>::max();
+    candidate.expires_at = signing_deadline.value_or(std::numeric_limits<std::uint64_t>::max());
 
     for (std::size_t i = 0; i < route.size(); ++i) {
         const auto* relay = evaluation.directory().find(route[i]);
@@ -414,11 +427,11 @@ struct NativeCredentialSet {
                 trusted[i].issuer_key_id, use_ipv6,
                 candidate.initiator_id, authenticated_initiator_keys,
                 allocation_ed, allocation_pq,
-                hop.allocation, hop.ownership) ||
+                hop.allocation, hop.ownership, signing_deadline) ||
             !controller.issue_owned_native_grant(
                 authenticated_session, direction, evaluation, i,
                 trusted[i].issuer_key_id, use_ipv6,
-                grant_ed, grant_pq, hop.grant)) {
+                grant_ed, grant_pq, hop.grant, signing_deadline)) {
             return false;
         }
         candidate.expires_at = std::min(
@@ -432,7 +445,7 @@ struct NativeCredentialSet {
             route.size() - 1, terminal_trust,
             authenticated_initiator, authenticated_initiator_keys,
             allocation_ed, allocation_pq,
-            candidate.terminal, candidate.terminal_ownership)) {
+            candidate.terminal, candidate.terminal_ownership, signing_deadline)) {
         return false;
     }
 
@@ -447,9 +460,12 @@ struct NativeCredentialSet {
     if (!retained ||
         retained->selection.route.relay_ids != route ||
         retained->hop_circuit_ids != allocation->hop_circuit_ids ||
-        retained->selection.inventory_generation !=
-            evaluation.inventory_generation() ||
-        !policy.approve(route) ||
+        retained->selection.inventory_generation != candidate.inventory_generation ||
+        candidate.inventory_generation != evaluation.inventory_generation() ||
+        retained->reserve_approval.has_value() != approval.has_value() ||
+        (approval && (retained->reserve_approval->inventory_generation != approval->inventory_generation ||
+                      retained->reserve_approval->expires_at != approval->expires_at)) ||
+        !retained->policy_approved(policy, native_credential_time()) ||
         !sign_native_credential_set(
             candidate, allocation_ed, allocation_pq) ||
         !verify_native_credential_set(
