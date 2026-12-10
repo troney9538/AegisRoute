@@ -2,6 +2,7 @@
 
 #include <aegis/control/route_evaluation_service.hpp>
 #include <aegis/control/route_protocol_v2.hpp>
+#include <aegis/control/reserve_route_policy.hpp>
 
 #include <array>
 #include <algorithm>
@@ -34,7 +35,9 @@ inline bool serve_status_socket(
     const std::function<std::uint8_t(int)>& receive_health = {},
     const std::function<bool(
         const RouteCandidate&, std::size_t, std::vector<std::uint8_t>&)>&
-        issue_lab_grant = {})
+        issue_lab_grant = {},
+    const std::function<std::optional<ReserveAuthorizationWindow>()>&
+        read_reserve_window = {})
 {
     if (path.empty() || path.front() != '/' ||
         path.size() >= sizeof(sockaddr_un::sun_path)) {
@@ -244,6 +247,43 @@ inline bool serve_status_socket(
                 if (receive_inventory && input == inventory_request) {
                     const auto result = receive_inventory(client);
                     (void)send_exact(&result, 1);
+                    ::close(client);
+                    continue;
+                }
+
+                if (input == reserve_route_request) {
+                    std::array<std::uint8_t, 8> generation_bytes{};
+                    std::array<std::uint8_t, protocol::header_size> route_header{};
+                    if (read_exact(generation_bytes.data(), generation_bytes.size()) &&
+                        read_exact(route_header.data(), route_header.size())) {
+                        const std::size_t count = route_header[6];
+                        if (count >= protocol::minimum_hops && count <= protocol::maximum_hops) {
+                            std::vector<std::uint8_t> wire(route_header.begin(), route_header.end());
+                            wire.resize(route_header.size() + count * protocol::relay_slot_size);
+                            protocol::DecodedRoute decoded{};
+                            if (read_exact(wire.data() + route_header.size(),
+                                           count * protocol::relay_slot_size) &&
+                                require_eof() && protocol::decode_request(wire, decoded)) {
+                                std::optional<ReserveRouteApproval> approval;
+                                if (route_service && read_reserve_window) {
+                                    std::uint64_t generation{};
+                                    for (const auto byte : generation_bytes)
+                                        generation = (generation << 8) | byte;
+                                    const auto window = read_reserve_window();
+                                    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                                        std::chrono::system_clock::now().time_since_epoch()).count();
+                                    if (window && seconds > 0) {
+                                        approval = evaluate_reserve_route(
+                                            *route_service, RouteCandidate{std::move(decoded.relay_ids)},
+                                            generation, *window, static_cast<std::uint64_t>(seconds),
+                                            std::chrono::steady_clock::now(), std::chrono::seconds(30));
+                                    }
+                                }
+                                const auto reply = encode_reserve_route_reply(approval);
+                                (void)send_exact(reply.data(), reply.size());
+                            }
+                        }
+                    }
                     ::close(client);
                     continue;
                 }

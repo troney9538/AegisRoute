@@ -10,6 +10,8 @@ using namespace aegis;
 namespace {
 using control::remote::Bytes;
 using control::remote::require;
+constexpr std::uint64_t primary_relay_count = 12;
+constexpr std::uint64_t max_reserve_relay_count = 6;
 volatile std::sig_atomic_t running=1;
 void stop(int){running=0;}
 std::map<std::string,std::string> fields(const Bytes& bytes){
@@ -44,8 +46,15 @@ public:
             require(values.at("http_return") == "1", "invalid HTTP return policy");
             expected.insert("http_return");
         }
-        const auto count=number(values.at("relay_count"));
-        require(count==12,"expected twelve pinned candidate relays");
+        const auto count = number(values.at("relay_count"));
+        std::uint64_t reserve_count = 0;
+        if (const auto reserve = values.find("reserve_relay_count"); reserve != values.end()) {
+            reserve_count = number(reserve->second);
+            require(reserve_count <= max_reserve_relay_count, "invalid reserve relay count");
+            expected.insert(reserve->first);
+        }
+        require(count == primary_relay_count + reserve_count,
+                "relay count must match twelve primary relays plus configured reserve relays");
         for(unsigned i=0;i<count;++i)for(const auto* suffix:{"id","instance","pin"})expected.insert("relay."+std::to_string(i)+"."+suffix);
         std::set<std::string> supplied;
         for(const auto& [key,value]:values){(void)value;supplied.insert(key);}
@@ -259,7 +268,8 @@ int main(int argc,char** argv){
                 control::NativeTrustPublisher publisher(policy.authority,id,instance,policy.generation,output/(id+".trust"),true);
                 require(policy.current() && publisher.publish(snapshot,control::native_credential_time()),"durable Trust publication failed");
             }
-            std::cout<<"TRUST_PUBLICATION_PASS relays=12 authorization_source=durable_database\n"<<std::flush;
+            std::cout << "TRUST_PUBLICATION_PASS relays=" << policy.relays.size()
+                      << " authorization_source=durable_database\n" << std::flush;
             } // Release the authorization read lock before waiting for the next cycle.
             if(operation=="publish")break;
             for(unsigned i=0;i<50 && running;++i)std::this_thread::sleep_for(std::chrono::milliseconds(100));

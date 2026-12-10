@@ -6,15 +6,18 @@
 #include <aegis/control/relay_inventory_stream_v1.hpp>
 #include <aegis/control/health_report_stream_v3.hpp>
 #include <aegis/control/sqlite_trusted_reporter_keys_v3.hpp>
+#include <aegis/control/native_remote_channel.hpp>
 #include <aegis/persistence/managed_sqlite_connection.hpp>
 #include <aegis/persistence/sqlite_storage_policy_config.hpp>
 
 #include <optional>
 
 #include <csignal>
+#include <filesystem>
 #include <fstream>
 #include <cstdlib>
 #include <iostream>
+#include <stdexcept>
 #include <unistd.h>
 
 namespace {
@@ -183,8 +186,25 @@ int main()
         };
     }
 
-    if (!serve_status_socket(
-            socket_path, running, &route_service, receive_inventory, receive_health))
+    std::function<std::optional<ReserveAuthorizationWindow>()> read_reserve_window;
+    if (const char* raw = std::getenv("AEGIS_POLICY_RESERVE_WINDOW"); raw != nullptr) {
+        const std::filesystem::path path(raw);
+        if (!path.is_absolute() || path.lexically_normal() != path) {
+            std::cerr << "Policy reserve window requires an absolute canonical path\n";
+            return EXIT_FAILURE;
+        }
+        read_reserve_window = [path]() -> std::optional<ReserveAuthorizationWindow> {
+            try {
+                const auto data = remote::root_file(path, 256);
+                return parse_reserve_authorization({
+                    reinterpret_cast<const char*>(data.data()), data.size()});
+            } catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+        };
+    }
+    if (!serve_status_socket(socket_path, running, &route_service, receive_inventory,
+                             receive_health, {}, read_reserve_window))
         return EXIT_FAILURE;
 
     std::cout << "Service stopped\n";

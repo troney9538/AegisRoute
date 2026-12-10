@@ -10,7 +10,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -45,7 +50,7 @@ RelayRecord relay(
     return record;
 }
 
-bool seed(RouteEvaluationService& service) {
+bool seed(RouteEvaluationService& service, bool primary_shortage) {
     RelayInventorySnapshot snapshot{};
     snapshot.generation = 1;
     snapshot.relays = {
@@ -58,6 +63,9 @@ bool seed(RouteEvaluationService& service) {
         relay("relayF", RelayDomain::F)
     };
 
+    for (auto& record : snapshot.relays)
+        record.instance_id = record.relay_id + "-instance";
+
     if (service.apply_inventory(snapshot, true) !=
         InventoryApplyResult::applied) {
         return false;
@@ -68,10 +76,12 @@ bool seed(RouteEvaluationService& service) {
     for (const auto& record : snapshot.relays) {
         RelayHealthObservation observation{};
         observation.relay_id = record.relay_id;
-        observation.status = RelayHealthStatus::healthy;
+        observation.status = primary_shortage && record.domain == RelayDomain::D
+            ? RelayHealthStatus::unavailable : RelayHealthStatus::healthy;
         observation.observed_at = now;
         observation.round_trip_time =
             std::chrono::milliseconds(10);
+        observation.instance_id = record.instance_id;
 
         if (!service.update_health(observation)) {
             return false;
@@ -119,7 +129,7 @@ bool check_fail_closed_policy() {
     {
         RouteEvaluationService service{};
 
-        if (!seed(service)) {
+        if (!seed(service, /*primary_shortage=*/false)) {
             report("Health test inventory setup", false);
             return false;
         }
@@ -257,10 +267,11 @@ bool check_fail_closed_policy() {
     return passed;
 }
 
+template <std::size_t ResponseSize>
 bool exchange(
     const std::string& path,
     const std::vector<std::uint8_t>& request,
-    std::array<std::uint8_t, 8>& response)
+    std::array<std::uint8_t, ResponseSize>& response)
 {
     int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return false;
@@ -407,15 +418,64 @@ bool check(
     return true;
 }
 
+bool check_reserve_socket(const std::string& path, const std::string& window_path)
+{
+    const auto route = protocol::encode_request({"relayA", "relayB", "relayC", "relayE"});
+    std::vector<std::uint8_t> request(reserve_route_request.begin(), reserve_route_request.end());
+    request.insert(request.end(), {0, 0, 0, 0, 0, 0, 0, 1});
+    request.insert(request.end(), route.begin(), route.end());
+
+    const auto check_reply = [&](const char* label, const auto& request_bytes,
+                                 std::optional<ReserveRouteApproval> expected) {
+        std::array<std::uint8_t, 24> reply{};
+        const bool matched = exchange(path, request_bytes, reply) &&
+                             reply == encode_reserve_route_reply(expected);
+        std::printf("%s: %s\n", matched ? "PASS" : "FAIL", label);
+        return matched;
+    };
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto write_window = [&](std::uint64_t expires_at) {
+        std::ofstream file(window_path, std::ios::trunc);
+        file << "version=1\ninventory_generation=1\nissued_at=" << now - 1
+             << "\nexpires_at=" << expires_at << '\n';
+        file.close();
+        return bool(file);
+    };
+
+    bool passed = check_reply("reserve denied without a window", request, std::nullopt);
+    const auto expires = now + 50;
+    if (!write_window(expires))
+        return false;
+    passed = check_reply("reserve authorized for current generation and expiry", request,
+                         ReserveRouteApproval{1, expires}) && passed;
+    passed = check("ordinary AGP2 still rejects E/F with reserve window open",
+                   path, route, 2, RouteDecision::relay_not_eligible) && passed;
+    auto stale_generation = request;
+    stale_generation[15] = 2;
+    passed = check_reply("reserve denied for mismatched generation",
+                         stale_generation, std::nullopt) && passed;
+    if (!write_window(now))
+        return false;
+    passed = check_reply("reserve denied at expiry", request, std::nullopt) && passed;
+    if (::unlink(window_path.c_str()) != 0)
+        return false;
+    return check_reply("reserve denied after removing the window", request, std::nullopt) && passed;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (::geteuid() != 10001) {
         std::fprintf(
             stderr,
             "ERROR: requires UID 10001\n");
         return 77;
     }
+
+    const bool reserve_fixture = argc == 2 && std::string_view(argv[1]) == "--reserve";
+    if (argc != 1 && !reserve_fixture)
+        return 1;
 
     if (!check_fail_closed_policy()) {
         return 1;
@@ -430,6 +490,7 @@ int main() {
 
     const std::string path =
         std::string(directory) + "/policy.sock";
+    const std::string window_path = std::string(directory) + "/reserve.conf";
 
     const pid_t child = ::fork();
 
@@ -447,13 +508,21 @@ int main() {
 
         RouteEvaluationService service{};
 
-        if (!seed(service)) {
+        if (!seed(service, reserve_fixture)) {
             std::fprintf(stderr, "FAIL: inventory seeding\n");
             std::_Exit(1);
         }
 
-        const bool ok =
-            serve_status_socket(path, running, &service);
+        std::function<std::optional<ReserveAuthorizationWindow>()> read_window;
+        if (reserve_fixture) {
+            read_window = [&] {
+                std::ifstream file(window_path);
+                const std::string contents{std::istreambuf_iterator<char>(file),
+                                           std::istreambuf_iterator<char>()};
+                return parse_reserve_authorization(contents);
+            };
+        }
+        const bool ok = serve_status_socket(path, running, &service, {}, {}, {}, read_window);
 
         std::_Exit(ok ? 0 : 1);
     }
@@ -477,6 +546,8 @@ int main() {
 
     if (!ready) {
         std::puts("FAIL: listener did not start");
+    } else if (reserve_fixture) {
+        passed = check_reserve_socket(path, window_path);
     } else {
         using protocol::encode_request;
 
@@ -568,6 +639,7 @@ int main() {
     }
 
     ::unlink(path.c_str());
+    ::unlink(window_path.c_str());
     ::rmdir(directory);
 
     std::puts(passed

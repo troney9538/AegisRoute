@@ -255,11 +255,20 @@ if(BUILD_TESTING)
         SKIP_RETURN_CODE 77
         LABELS "integration;requires-uid-10001"
     )
+    add_test(NAME aegis-reserve-policy-socket-integration-test
+             COMMAND aegis-route-policy-socket-integration-test --reserve)
+    set_tests_properties(aegis-reserve-policy-socket-integration-test
+        PROPERTIES SKIP_RETURN_CODE 77 LABELS "integration;requires-uid-10001" TIMEOUT 30)
 endif()
 
 # Native adaptive route allocation.
 if(BUILD_TESTING)
     find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+
+    add_executable(aegis-reserve-route-policy-test tests/reserve_route_policy_test.cpp)
+    target_link_libraries(aegis-reserve-route-policy-test PRIVATE aegis-control)
+    target_compile_options(aegis-reserve-route-policy-test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    add_test(NAME aegis-reserve-route-policy-test COMMAND aegis-reserve-route-policy-test)
 
     add_executable(
         aegis-adaptive-route-allocator-test
