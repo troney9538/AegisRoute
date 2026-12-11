@@ -27,7 +27,49 @@ All three VMs need an x86-64 Linux guest, Python 3.12 or newer, systemd, and a
 non-root operator with sudo access. Start with Fedora 45, Debian 13, or Ubuntu
 26.04. The installer requires OpenSSL 3.5 or newer with working ML-KEM-768 and
 ML-DSA-65 support. Stock Debian 12 and Ubuntu 24.04 packages lack that
-OpenSSL version. On Windows, install Git and OpenSSH on the workstation.
+OpenSSL version.
+
+## Dependencies
+
+### Install before running the installer
+
+- **Every Linux VM** needs Bash, Python 3.12 or newer as `python3`, GNU
+  coreutils (including `sha256sum` and `base64`), and a non-root operator
+  with `sudo` access. Make the distribution's package repositories
+  reachable from each VM.
+- **Local Bash builds** need Git on the Linux VM to fetch the pinned
+  source. For an offline build, see the [runtime guide](deploy/runtime/README.md)
+  for the archive and SHA-256 options.
+- **Windows-operated builds** need PowerShell, Git, and the OpenSSH
+  client tools `ssh` and `scp` on Windows. Install and start the OpenSSH
+  server (`openssh-server`) on each Linux target. Use an operator SSH key
+  and verify each VM's host key before running the installer.
+- **Service activation** needs a running systemd, `flock` from
+  `util-linux`, and the standard Linux account tools (`useradd` and
+  `groupadd`). SELinux-enabled targets also need `restorecon` from
+  `policycoreutils` to label the installed files.
+
+### Packages the installer adds when missing
+
+| Purpose | Fedora (`dnf`) | Debian or Ubuntu (`apt-get`) |
+| --- | --- | --- |
+| Build and run smoke tests | `cmake`, `gcc-c++`, `make` | `cmake`, `g++`, `make` |
+| OpenSSL tools and headers | `openssl`, `openssl-devel` | `openssl`, `libssl-dev` |
+| SQLite headers | `sqlite-devel` | `libsqlite3-dev` |
+| Network inspection tools | `iproute` | `iproute2` |
+| Server containers and private networks | `podman` (server only) | `podman` (server only) |
+
+The source needs CMake 3.25 or newer, including CTest, and a compiler
+that supports C++23. The installer checks that OpenSSL is 3.5 or newer
+and can use ML-KEM-768 and ML-DSA-65 before compiling.
+
+### Dependencies for the prepared lab
+
+The role bundles supply the service configuration, identities and trust
+inputs described in [step 3](#3-prepare-the-deployment-bundles). Install
+the destination application required by the workload, such as its SSH/SFTP
+service or HTTP application. For the optional dashboard and live proof
+runners, use their [separate setup instructions](deploy/terminal-dashboard/README.md).
 
 ## 1. Connect the VM networks
 
