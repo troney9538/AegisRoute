@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and install the pinned primary AegisRoute runtime on a Fedora VM."""
+"""Build and install the pinned AegisRoute runtime on x86-64 Linux."""
 
 import argparse
 import hashlib
@@ -17,8 +17,19 @@ import tempfile
 
 
 REVISION = "b1b6626fb62e8b5b958611fff40243878315f7ca"
+UPSTREAM = "https://github.com/troney9538/AegisRoute.git"
+RELEASE_REF = "refs/heads/milestone/primary-generation-three-in-progress"
 PREFIX = Path("/opt/aegisroute")
-BUILD_PACKAGES = ("cmake", "gcc-c++", "make", "openssl-devel", "sqlite-devel")
+BUILD_PACKAGES = {
+    "dnf": ("cmake", "gcc-c++", "make", "openssl", "openssl-devel", "sqlite-devel", "iproute"),
+    "apt-get": ("cmake", "g++", "make", "openssl", "libssl-dev", "libsqlite3-dev", "iproute2"),
+}
+SERVER_SETUP_BINARIES = {
+    "aegis-allocation-db-provision": "persistence",
+    "aegis-db-provision": "persistence",
+    "aegis-native-client-identity": "controller",
+    "aegis-native-path-probe": "router",
+}
 ENDPOINT = {
     "aegis-native-boundary-service": "router",
     "aegis-native-path-probe": "router",
@@ -29,6 +40,7 @@ ENDPOINT = {
 }
 BINARIES = {
     "server": {
+        **SERVER_SETUP_BINARIES,
         "aegis-controller": "controller",
         "aegis-native-issuer-identity": "controller",
         "aegis-native-client-enroll": "controller",
@@ -66,15 +78,41 @@ def elevate(*args, capture=False):
 
 def check_platform():
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
-        raise ValueError("This runtime installer targets x86-64 Fedora Linux.")
+        raise ValueError("Run the installer on an x86-64 Linux VM.")
     if sys.version_info < (3, 12):
-        raise ValueError("Python 3.12 or later is required.")
-    if platform.freedesktop_os_release().get("ID") != "fedora":
-        raise ValueError("This runtime installer targets Fedora Linux.")
+        raise ValueError("Python 3.12 or later is required. Debian 13 includes a suitable version.")
+    os_release = platform.freedesktop_os_release()
+    distro = os_release.get("ID", "")
+    parents = os_release.get("ID_LIKE", "").split()
+    if distro == "fedora":
+        package_manager = "dnf"
+    elif distro in ("debian", "ubuntu") or "debian" in parents or "ubuntu" in parents:
+        package_manager = "apt-get"
+    else:
+        raise ValueError("Use Fedora, Debian 13, Ubuntu 26.04 LTS, or a compatible Debian-based VM.")
     if os.geteuid() == 0:
         raise ValueError("Run as the VM operator. The installer requests sudo for setup only.")
     if not shutil.which("sudo"):
         raise ValueError("The VM operator needs sudo to install into /opt/aegisroute.")
+    return package_manager
+
+
+def fetch_source(work):
+    if not shutil.which("git"):
+        raise ValueError("Install Git on the Linux VM or supply --archive and --sha256.")
+    checkout = work / "checkout"
+    archive = work / "aegisroute-source.tar.gz"
+    run("git", "init", "--quiet", "--", checkout)
+    run("git", "-C", checkout, "fetch", "--no-tags", "--no-recurse-submodules",
+        "--depth=1", UPSTREAM, RELEASE_REF)
+    fetched = run("git", "-C", checkout, "rev-parse", "--verify", "FETCH_HEAD^{commit}",
+                  capture=True).strip()
+    if fetched != REVISION:
+        raise ValueError(f"The release reference did not resolve to {REVISION}.")
+    run("git", "-C", checkout, "archive", "--format=tar.gz", f"--output={archive}", REVISION)
+    digest = file_sha256(archive)
+    print(f"AEGISROUTE_SOURCE commit={REVISION} sha256={digest}", flush=True)
+    return archive, digest
 
 
 def expand_source(archive, expected_sha, dest):
@@ -91,13 +129,38 @@ def expand_source(archive, expected_sha, dest):
         raise ValueError("The source archive must contain the repository at its root.")
 
 
-def prepare_build_tools(role):
-    packages = BUILD_PACKAGES + (("podman",) if role == "server" else ())
-    missing = [pkg for pkg in packages if subprocess.run(
-        ["rpm", "-q", pkg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-    ).returncode != 0]
+def package_installed(package, package_manager):
+    if package_manager == "dnf":
+        return subprocess.run(
+            ["rpm", "-q", "--", package], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        ).returncode == 0
+    query = subprocess.run(
+        ["dpkg-query", "-W", "-f=${db:Status-Status}", "--", package],
+        capture_output=True, text=True,
+    )
+    return query.returncode == 0 and query.stdout.strip() == "installed"
+
+
+def prepare_build_tools(role, package_manager):
+    packages = BUILD_PACKAGES[package_manager] + (("podman",) if role == "server" else ())
+    missing = [package for package in packages if not package_installed(package, package_manager)]
     if missing:
-        elevate("dnf", "install", "-y", *missing)
+        if package_manager == "apt-get":
+            elevate("apt-get", "update")
+        elevate(package_manager, "install", "-y", *missing)
+
+    # Detect a stock older Debian or Ubuntu release before starting the build.
+    version = run("openssl", "version", capture=True).strip()
+    match = re.match(r"OpenSSL (\d+)\.(\d+)\.(\d+)\b", version)
+    if not match or tuple(map(int, match.groups())) < (3, 5, 0):
+        raise ValueError(f"OpenSSL 3.5 or newer is required for ML-KEM and ML-DSA. Found: {version}")
+    algorithms = (
+        ("-kem-algorithms", "ML-KEM-768"),
+        ("-signature-algorithms", "ML-DSA-65"),
+    )
+    for category, algorithm in algorithms:
+        if algorithm not in run("openssl", "list", category, capture=True).upper():
+            raise ValueError(f"The active OpenSSL provider does not list {algorithm}.")
 
 
 def build_and_test(source, build, role, jobs):
@@ -140,7 +203,10 @@ def read_receipt(release, role):
     receipt = json.loads(manifest.read_text(encoding="utf-8"))
     if receipt.get("source_revision") != REVISION or receipt.get("role") != role:
         raise ValueError(f"Wrong release manifest in {release}.")
-    if set(receipt["binaries"]) != set(BINARIES[role]):
+    installed = set(receipt["binaries"])
+    required = set(BINARIES[role])
+    previous_server_layout = role == "server" and installed == required - SERVER_SETUP_BINARIES.keys()
+    if installed != required and not previous_server_layout:
         raise ValueError(f"Incomplete or unexpected binary list in {release}.")
     for name, digest in receipt["binaries"].items():
         binary = release / "bin" / name
@@ -224,8 +290,11 @@ def select_release(release, releases):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--role", choices=BINARIES, required=True)
-    parser.add_argument("--archive", type=Path, help="git archive of the pinned release")
-    parser.add_argument("--sha256", help="SHA-256 of the source archive")
+    parser.add_argument("--config", type=Path,
+                        help="root-owned deployment bundle directory for systemd provisioning")
+    parser.add_argument("--archive", type=Path,
+                        help="local git archive of the pinned release (default: fetch it from GitHub)")
+    parser.add_argument("--sha256", help="SHA-256 required with --archive")
     parser.add_argument("--jobs", default=4, type=int)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="verify the installed release without building")
@@ -242,7 +311,17 @@ def main():
         print("tests=" + ",".join((*CRYPTO_TESTS, ROLE_TEST[args.role])))
         return
 
-    check_platform()
+    if args.config is not None and (args.check or args.enable_readiness):
+        parser.error("--config is for installation and supplies its own systemd services")
+    package_manager = check_platform()
+    provisioner = Path(__file__).resolve().with_name("provision_runtime.py")
+    provision = ()
+    if args.config is not None:
+        if not args.config.is_absolute():
+            parser.error("--config requires an absolute path on this VM")
+        provision = ("/usr/bin/python3", "-I", provisioner,
+                     "--role", args.role, "--config", args.config)
+        elevate(*provision, "--validate")
     if args.check:
         releases = PREFIX / args.role / "releases"
         for directory in (Path("/opt"), PREFIX, releases.parent, releases):
@@ -253,22 +332,27 @@ def main():
         print(f"AEGIS_RUNTIME_FILES_VERIFIED role={args.role} release={active[0]}")
         return
 
-    if not args.archive or not re.fullmatch("[0-9a-fA-F]{64}", args.sha256 or ""):
-        parser.error("Install requires --archive and its --sha256.")
-    digest = args.sha256.lower()
+    if args.archive is not None or args.sha256 is not None:
+        if args.archive is None or not re.fullmatch("[0-9a-fA-F]{64}", args.sha256 or ""):
+            parser.error("--archive and a valid --sha256 must be supplied together.")
     helper = Path(__file__).resolve().with_name("endpoint_setup.py") if args.role != "server" else None
     helper_sha = file_sha256(helper) if helper is not None else None
     with tempfile.TemporaryDirectory(prefix="aegis-runtime-build-") as temp:
         work = Path(temp)
+        if args.archive is None:
+            archive, digest = fetch_source(work)
+        else:
+            archive, digest = args.archive, args.sha256.lower()
         source = work / "source"
         source.mkdir()
-        expand_source(args.archive, digest, source)
-        prepare_build_tools(args.role)
+        expand_source(archive, digest, source)
+        prepare_build_tools(args.role, package_manager)
         releases = initialize_tree(args.role)
         active = active_release(args.role, releases)
         previous = active[0] if active else None
         if (active and active[1].get("source_archive_sha256") == digest
-                and active[1].get("endpoint_setup_sha256") == helper_sha):
+                and active[1].get("endpoint_setup_sha256") == helper_sha
+                and set(active[1]["binaries"]) == set(BINARIES[role])):
             release = active[0]
         else:
             binaries, tests = build_and_test(source, work / "build", args.role, args.jobs)
@@ -279,10 +363,18 @@ def main():
                     "--role", args.role, "--bin-dir", release / "bin", *options)
         if release != previous:
             select_release(release, releases)
+        if provision:
+            try:
+                elevate("flock", "--exclusive", "/run/aegisroute-install.lock", *provision)
+            except (OSError, subprocess.SubprocessError):
+                if previous is not None and release != previous:
+                    select_release(previous, releases)
+                raise
         print(f"AEGIS_RUNTIME_INSTALLED role={args.role} revision={REVISION} release={release}")
         if previous and previous != release:
             print(f"previous_release={previous}")
-        print("Protected traffic requires the lab's topology, authority enrollment, and signed trust configuration.")
+        if not provision:
+            print("Use --config to install the lab network and service bundle for this VM.")
 
 
 if __name__ == "__main__":

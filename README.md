@@ -2,6 +2,8 @@
 
 # This repository uses MIT License.
 
+See the [MIT license text](LICENSE).
+
 AegisRoute is an experimental secure-communications platform inspired by
 onion routing. The three-VM Hyper-V lab carries protected SFTP and HTTP
 between a client and a destination. The server runs the control plane and
@@ -49,21 +51,69 @@ protocol and cryptographic processing. The IPv6 evidence covers the tested
 relay transport. The application evidence covers the named IPv4 SFTP and HTTP
 runs.
 
-## Install the runtime on a new VM
+## Install AegisRoute
 
-The [runtime installer](deploy/runtime/README.md) builds the AegisRoute
-binaries on a clean Fedora VM from the pinned Generation 3 source and tests
-the build before installation. Run it from Windows PowerShell with the target
-VM's SSH login and one role:
+The runtime runs on Linux with systemd. Use an x86-64 Fedora 45, Debian 13,
+or Ubuntu 26.04 VM or Linux machine with Python 3.12 or later and a sudo-capable
+non-root account. The installer uses the distribution's package manager and
+checks for OpenSSL 3.5 or newer with ML-KEM-768 and ML-DSA-65 available.
+On a Windows workstation, use PowerShell to install onto the Linux VMs over SSH.
+
+1. Prepare the server, client, and destination Linux systems. Assign the
+   isolated data interfaces for your deployment. Keep management SSH available
+   independently of the test links.
+2. Put each role's root-owned bundle on the corresponding Linux system under
+   `/etc/aegisroute-bundles/ROLE`. The
+   [deployment bundle guide](deploy/runtime/README.md#deployment-bundle)
+   lists the required mesh, identity, state, and service inputs. Bundles are
+   deployment-specific. This repository does not ship a generated Generation 3
+   bundle for a new lab.
+3. Run the installer once per role using one of the commands below. It builds the
+   pinned source, runs CTest smoke checks, creates the runtime's `current` symlink,
+   installs the supplied files and units, and enables and verifies the configured
+   systemd services. A successful service activation prints `AEGIS_SYSTEM_READY`;
+   verify protected application traffic separately after all three roles are up.
+
+### Windows workstation
+
+Install Git and the OpenSSH client, clone the repository, and confirm you can
+connect to each VM with your SSH key and a verified host key. From the repository
+root in PowerShell, substitute the actual VM hostnames and account.
 
 ```powershell
-& './deploy/runtime/Install-AegisRouteOnVm.ps1' -Target 'user@VM_ADDRESS' -Role client
+& './deploy/runtime/Install-AegisRouteOnVm.ps1' -Target 'operator@server-vm' -Role server -Config '/etc/aegisroute-bundles/server'
+& './deploy/runtime/Install-AegisRouteOnVm.ps1' -Target 'operator@client-vm' -Role client -Config '/etc/aegisroute-bundles/client'
+& './deploy/runtime/Install-AegisRouteOnVm.ps1' -Target 'operator@destination-vm' -Role destination -Config '/etc/aegisroute-bundles/destination'
 ```
 
-Use `server` or `destination` for the other roles. Client and destination
-installs generate a local identity for public-key enrollment. The runtime
-guide covers the isolated network, enrollment, and signed configuration
-needed before protected traffic can run.
+### Fedora or Debian-based system
+
+On each target Linux system, install Git if needed. Use the appropriate package
+manager for that system.
+
+```bash
+# Fedora
+sudo dnf install -y git
+
+# Debian or Ubuntu
+sudo apt-get update
+sudo apt-get install -y git
+```
+
+On the Linux server, clone the repository and run the server installer.
+
+```bash
+git clone https://github.com/troney9538/AegisRoute.git
+cd AegisRoute
+bash deploy/runtime/install-aegisroute.sh --role server --config /etc/aegisroute-bundles/server
+```
+
+On the client and destination, clone the repository and replace both
+server role values with the matching role for that machine.
+
+Omit `--config` or `-Config` to build and install role binaries before preparing
+the deployment bundle. See the [installer guide](deploy/runtime/README.md) for
+verification, offline installation, and configuration details.
 
 ## Dashboard installation on prepared lab VMs
 

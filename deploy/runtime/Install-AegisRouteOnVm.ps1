@@ -1,3 +1,13 @@
+<#
+.SYNOPSIS
+Builds and installs AegisRoute on an SSH-accessible Linux VM from Windows.
+
+.PARAMETER Config
+Absolute path of the deployment configuration directory on the Linux VM.
+Provision the directory on the VM before installation. Configuration and
+key files in that directory are read on the VM and are never uploaded by
+this launcher. Omitting this option installs the runtime binaries.
+#>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
@@ -7,7 +17,9 @@ param(
     [string]$Role,
     [ValidateRange(1, 64)]
     [int]$Jobs,
-    [switch]$EnableReadiness
+    [switch]$EnableReadiness,
+    [ValidateNotNullOrEmpty()]
+    [string]$Config
 )
 
 Set-StrictMode -Version Latest
@@ -26,8 +38,12 @@ $SshOptions = @(
 )
 
 $Role = $Role.ToLowerInvariant()
+$ConfigureRuntime = $PSBoundParameters.ContainsKey('Config')
 if ($EnableReadiness -and $Role -eq 'server') {
     throw '-EnableReadiness is available only for an endpoint role.'
+}
+if ($ConfigureRuntime -and $Config -cnotmatch '\A/(?:[^/\x00-\x1f\x7f]+/)*[^/\x00-\x1f\x7f]+/?\z') {
+    throw '-Config must be an absolute directory path on the Linux VM.'
 }
 
 if ($Target -cnotmatch '\A([a-zA-Z_][a-zA-Z0-9_.-]*)@([^@\s]+)\z') {
@@ -55,9 +71,16 @@ if ($Address -match ':') {
     $ScpTarget = $SshTarget
 }
 
-$InstallScript = Join-Path $PSScriptRoot 'install_runtime.py'
-$EndpointScript = Join-Path $PSScriptRoot 'endpoint_setup.py'
-foreach ($Path in @($InstallScript, $EndpointScript)) {
+$InstallerFiles = @('install_runtime.py', 'endpoint_setup.py')
+if ($ConfigureRuntime) {
+    $InstallerFiles += 'provision_runtime.py'
+} else {
+    Write-Host 'Runtime-only installation. Supply -Config with a deployment directory on the Linux VM to provision services.'
+}
+$InstallerScripts = @(foreach ($Name in $InstallerFiles) {
+    Join-Path $PSScriptRoot $Name
+})
+foreach ($Path in $InstallerScripts) {
     $File = Get-Item -LiteralPath $Path
     if ($File.PSIsContainer -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw "Expected a regular installer file at $Path."
@@ -75,6 +98,10 @@ function ConvertTo-AegisRemoteCommand([string]$Script) {
     "printf '%s' '$Encoded' | base64 -d | bash"
 }
 
+function ConvertTo-AegisShellArgument([string]$Value) {
+    "'" + $Value.Replace("'", "'\''") + "'"
+}
+
 $LocalStage = Join-Path ([IO.Path]::GetTempPath()) ('aegisroute-vm-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $LocalStage | Out-Null
 $SourceRepo = Join-Path $LocalStage 'source'
@@ -89,7 +116,7 @@ if ($Fetched.Count -ne 1 -or $Fetched[0].Trim() -cne $Revision) {
 }
 Invoke-AegisGit -Arguments @('-C',$SourceRepo,'archive','--format=tar.gz',"--output=$Archive",$Revision)
 
-$Payload = @($Archive, $InstallScript, $EndpointScript)
+$Payload = @($Archive) + $InstallerScripts
 $Hashes = [ordered]@{}
 foreach ($Path in $Payload) {
     $Hashes[[IO.Path]::GetFileName($Path)] = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -115,13 +142,17 @@ Write-Host "AEGISROUTE_REMOTE_STAGE target=$SshTarget path=$RemoteStage"
 if ($LASTEXITCODE -ne 0) { throw "Upload failed. The staging directory remains at $SshTarget`:$RemoteStage." }
 
 $Manifest = ($Hashes.GetEnumerator() | ForEach-Object { "$($_.Value)  $($_.Key)" }) -join "`n"
+$PayloadNames = $Hashes.Keys -join ' '
 $InstallArguments = "--role $Role --archive '$RemoteStage/aegisroute-source.tar.gz' --sha256 $ArchiveHash"
 if ($PSBoundParameters.ContainsKey('Jobs')) { $InstallArguments += " --jobs $Jobs" }
 if ($EnableReadiness) { $InstallArguments += ' --enable-readiness' }
+if ($ConfigureRuntime) {
+    $InstallArguments += ' --config ' + (ConvertTo-AegisShellArgument $Config)
+}
 $Run = @"
 set -euo pipefail
 cd -- '$RemoteStage'
-for file in aegisroute-source.tar.gz install_runtime.py endpoint_setup.py; do
+for file in $PayloadNames; do
     test -f "`$file" && test ! -L "`$file" || exit 1
 done
 sha256sum --check --strict <<'AEGISROUTE_UPLOAD_SHA256'

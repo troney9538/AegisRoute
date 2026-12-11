@@ -1,4 +1,4 @@
-"""Provision the local identity and optional native readiness service on Fedora."""
+"""Provision the local identity and optional native readiness service on Linux."""
 
 import argparse
 import fcntl
