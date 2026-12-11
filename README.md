@@ -1,5 +1,7 @@
 # AegisRoute
 
+# This repository uses MIT License.
+
 AegisRoute is an experimental secure-communications platform inspired by
 onion routing. The three-VM Hyper-V lab carries protected SFTP and HTTP
 between a client and a destination. The server runs the control plane and
