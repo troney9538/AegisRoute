@@ -53,6 +53,11 @@ runs.
 
 ## Install AegisRoute
 
+Follow the [step-by-step installation guide](INSTALL.md) for minimum VM
+allocations, network setup, first builds, and service verification. On fresh
+VMs, build each role and record the endpoint public keys before preparing
+deployment bundles.
+
 The runtime runs on Linux with systemd. Use an x86-64 Fedora 45, Debian 13,
 or Ubuntu 26.04 VM or Linux machine with Python 3.12 or later and a sudo-capable
 non-root account. The installer uses the distribution's package manager and
