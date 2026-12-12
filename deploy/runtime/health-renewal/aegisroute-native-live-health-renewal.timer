@@ -1,0 +1,11 @@
+[Unit]
+Description=Check AegisRoute health reporter credential validity
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*-*-* *:00/15:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

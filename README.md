@@ -25,6 +25,11 @@ all four authorization roles to DENY.
 | Protected HTTP | The client verified the 2,240-byte response body by SHA-256. The destination journal recorded `127.0.0.1` as the HTTP application peer. |
 | Authenticated IPv6 relay transport | The deployed mesh carried fresh authenticated relay responses from C1 to D1 and from D1 to C1. |
 
+The [December 12 follow-up](docs/research/health-reporter-recovery.md) records
+the reporter credential expiry, the failed HTTP attempt, and the successful
+repeat after manual renewal. The optional [reporter renewal timer](deploy/runtime/README.md#keep-generation-3-health-reporting-active)
+is available for the prepared Generation 3 server.
+
 ## How the live service works
 
 1. The Controller uses the authenticated relay inventory and signed health
@@ -50,6 +55,11 @@ The routers carry streams between isolated lab networks. The relays implement
 protocol and cryptographic processing. The IPv6 evidence covers the tested
 relay transport. The application evidence covers the named IPv4 SFTP and HTTP
 runs.
+
+The health refresh timer submits signed relay observations throughout server
+operation. Policy and the Controller check the reporter credential's validity,
+and routes require recent accepted observations. Credential renewal is a
+separate maintenance task.
 
 ## Install AegisRoute
 

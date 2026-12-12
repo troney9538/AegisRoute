@@ -1,0 +1,19 @@
+[Unit]
+Description=Renew the Generation 3 AegisRoute health reporter credential
+After=aegisroute-native-trust-publisher.service aegisroute-native-live-policy.service aegisroute-native-live-controller.service aegisroute-native-live-health-intake.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/aegisroute/native-live-routes-v1/renew-health-reporter.py
+TimeoutStartSec=45s
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run /var/lib/aegis-control/native-live-routes-v1
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX

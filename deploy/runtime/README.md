@@ -149,3 +149,52 @@ the built release and staged configuration for diagnosis or retry.
 For the existing laboratory's operation and evidence, see the
 [terminal dashboard guide](../terminal-dashboard/README.md). A clean
 Generation 3 lab with a freshly generated bundle has not yet been verified.
+
+## Keep Generation 3 health reporting active
+
+On the prepared Fedora `aegisroute-server` VM, the native health-refresh timer
+continues to submit signed observations as the system runs. A separate,
+opt-in timer checks the reporter credential every 15 minutes and after boot.
+When a credential has 12 hours or less remaining, the worker issues a new
+24-hour version for the 12 primary relays. The same reporter identity,
+signing keys, epoch, and durable replay counters stay in use. Policy and the
+Controller keep enforcing credential expiry and recent signed health.
+
+From a trusted checkout on the existing server VM, install the maintenance
+timer as an administrator.
+
+```bash
+sudo /usr/bin/python3 -I deploy/runtime/install-health-renewal.py
+```
+
+The installer checks the existing native services, Generation 3 enrollment,
+and primary-only configuration. It expects all four application roles at
+DENY. Schedule installation outside an HTTP or SFTP proof window. Once
+installed, a busy maintenance or proof lock defers renewal to a later timer
+run. Renewing can also recover an expired credential after downtime, provided
+the enrolled reporter remains unrevoked in both stores.
+
+Inspect the timer and its most recent checks.
+
+```bash
+systemctl list-timers aegisroute-native-live-health-renewal.timer
+sudo journalctl -b -u aegisroute-native-live-health-renewal.service --no-pager
+sudo /usr/bin/python3 -I /usr/local/libexec/aegisroute/native-live-routes-v1/renew-health-reporter.py --check
+```
+
+`REPORTER_RENEWAL_TIMER_INSTALLED` confirms scheduling. A renewal reports
+`REPORTER_RENEWAL_PASS` after both credential stores are updated. Verify
+accepted fresh reports and route eligibility in the Controller, then run the
+protected HTTP proof and check that all four roles return to DENY. Verify
+renewal across an expiration boundary and after a VM reboot before relying on
+unattended operation.
+
+To stop scheduled renewal, disable the maintenance timer. Existing
+credentials continue to expire at their recorded deadlines.
+
+```bash
+sudo systemctl disable --now aegisroute-native-live-health-renewal.timer
+```
+
+See the [December 12 lab record](../../docs/research/health-reporter-recovery.md)
+for the expiry and recovery observed during manual testing.
