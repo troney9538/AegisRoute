@@ -186,12 +186,14 @@ tested configuration and policy cases.
 
 ## Build and verification
 
-The [verified Generation 3 source](https://github.com/troney9538/AegisRoute/tree/b1b6626fb62e8b5b958611fff40243878315f7ca)
-uses C++23, CMake 3.25 or newer, and OpenSSL with the required primitives and
-provider support. Its local regression gate is `./scripts/verify-regression.sh`.
-See the [development verification policy](https://github.com/troney9538/AegisRoute/blob/b1b6626fb62e8b5b958611fff40243878315f7ca/docs/DEVELOPMENT_VERIFICATION.md)
-for the test manifest and release criteria. An earlier component baseline
-passed all 25 registered tests before hybrid transcript integration.
+The Generation 3 runtime and reporter renewal tooling are available on
+`main`. The installers use the
+[pinned lab-tested runtime](https://github.com/troney9538/AegisRoute/tree/b1b6626fb62e8b5b958611fff40243878315f7ca)
+for reproducible builds. The runtime uses C++23, CMake 3.25 or newer, and
+OpenSSL with the required primitives and provider support.
+Run `./scripts/verify-regression.sh` on Linux and see the
+[development verification policy](docs/DEVELOPMENT_VERIFICATION.md)
+for the test manifest and release criteria.
 
 ## SQLite Persistent Security-State Storage
 

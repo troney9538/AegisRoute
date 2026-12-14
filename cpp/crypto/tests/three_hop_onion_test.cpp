@@ -9,6 +9,8 @@
 #include <string_view>
 #include <vector>
 
+#include <openssl/crypto.h>
+
 namespace {
 
 [[nodiscard]]
@@ -162,17 +164,17 @@ int main()
 
     all_passed &=
         expect(
-            client_a1_key == relay_a1_key &&
-            client_a2_key == relay_a2_key &&
-            client_a3_key == relay_a3_key,
+            (CRYPTO_memcmp(client_a1_key.data(), relay_a1_key.data(), client_a1_key.size()) == 0) &&
+            (CRYPTO_memcmp(client_a2_key.data(), relay_a2_key.data(), client_a2_key.size()) == 0) &&
+            (CRYPTO_memcmp(client_a3_key.data(), relay_a3_key.data(), client_a3_key.size()) == 0),
             "client and relays agree on all three hop keys"
         );
 
     all_passed &=
         expect(
-            client_a1_key != client_a2_key &&
-            client_a1_key != client_a3_key &&
-            client_a2_key != client_a3_key,
+            (CRYPTO_memcmp(client_a1_key.data(), client_a2_key.data(), client_a1_key.size()) != 0) &&
+            (CRYPTO_memcmp(client_a1_key.data(), client_a3_key.data(), client_a1_key.size()) != 0) &&
+            (CRYPTO_memcmp(client_a2_key.data(), client_a3_key.data(), client_a2_key.size()) != 0),
             "A1 A2 and A3 use distinct hop keys"
         );
 

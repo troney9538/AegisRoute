@@ -1,5 +1,7 @@
 #pragma once
 
+#include <aegis/crypto/secure_buffer.hpp>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -10,13 +12,13 @@ inline constexpr std::size_t x25519_key_size{32};
 inline constexpr std::size_t x25519_shared_secret_size{32};
 
 using X25519PrivateKey =
-    std::array<std::uint8_t, x25519_key_size>;
+    SecureBuffer<x25519_key_size>;
 
 using X25519PublicKey =
     std::array<std::uint8_t, x25519_key_size>;
 
 using X25519SharedSecret =
-    std::array<std::uint8_t, x25519_shared_secret_size>;
+    SecureBuffer<x25519_shared_secret_size>;
 
 struct X25519KeyPair
 {

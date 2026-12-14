@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 namespace aegis::crypto {
 namespace {
@@ -112,7 +113,7 @@ bool hkdf_sha256_derive_key(
         return false;
     }
 
-    derived_key = candidate;
+    derived_key = std::move(candidate);
     return true;
 }
 

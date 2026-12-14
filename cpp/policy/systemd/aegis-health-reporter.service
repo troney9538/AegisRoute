@@ -1,0 +1,11 @@
+[Unit]
+Description=Report authenticated AegisRoute relay health
+
+[Service]
+Type=oneshot
+User=10001
+Group=10001
+UMask=0077
+NoNewPrivileges=yes
+EnvironmentFile=/etc/aegisroute/health-reporter.env
+ExecStart=/usr/bin/bash /usr/local/libexec/aegisroute/run-health-reporters.sh /usr/local/bin/aegis-report-health ${AEGIS_POLICY_SOCKET} ${AEGIS_REPORTER_RELAY_LIST} ${AEGIS_REPORTER_ID} ${AEGIS_REPORTER_EPOCH} ${AEGIS_REPORTER_SEQUENCE_DB}

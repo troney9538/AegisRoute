@@ -14,7 +14,8 @@ using SerializedCell = std::vector<std::uint8_t>;
 enum class CellSerializeError : std::uint8_t
 {
     none = 0,
-    payload_too_large
+    payload_too_large,
+    invalid_header
 };
 
 struct CellSerializeResult

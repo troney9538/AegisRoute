@@ -1,5 +1,7 @@
 #include <aegis/crypto/x25519.hpp>
 
+#include <openssl/crypto.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -24,12 +26,26 @@ template <typename Array>
 bool is_all_zero(const Array& value)
 {
     return std::all_of(
-        value.begin(),
-        value.end(),
+        value.data(),
+        value.data() + value.size(),
         [](std::uint8_t byte) {
             return byte == 0;
         }
     );
+}
+
+
+template <std::size_t Size>
+[[nodiscard]]
+bool secure_equal(
+    const aegis::crypto::SecureBuffer<Size>& left,
+    const aegis::crypto::SecureBuffer<Size>& right)
+{
+    return CRYPTO_memcmp(
+        left.data(),
+        right.data(),
+        Size
+    ) == 0;
 }
 
 } // namespace
@@ -119,7 +135,7 @@ int main()
 
     all_passed &=
         expect(
-            alice_bob == bob_alice,
+            secure_equal(alice_bob, bob_alice),
             "both parties derive identical shared secret"
         );
 
@@ -140,7 +156,7 @@ int main()
 
     all_passed &=
         expect(
-            alice_charlie != alice_bob,
+            !secure_equal(alice_charlie, alice_bob),
             "different peer produces different shared secret"
         );
 

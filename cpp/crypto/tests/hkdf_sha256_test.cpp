@@ -1,5 +1,7 @@
 #include <aegis/crypto/hkdf_sha256.hpp>
 
+#include <openssl/crypto.h>
+
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -43,7 +45,7 @@ int main()
     };
 
     // First 32 bytes of RFC 5869 Test Case 1 OKM.
-    const aegis::crypto::HkdfSha256Key expected{
+    const std::array<std::uint8_t, 32> expected{
         0x3c, 0xb2, 0x5f, 0x25, 0xfa, 0xac, 0xd5, 0x7a,
         0x90, 0x43, 0x4f, 0x64, 0xd0, 0x36, 0x2f, 0x2a,
         0x2d, 0x2d, 0x0a, 0x90, 0xcf, 0x1a, 0x5a, 0x4c,
@@ -68,7 +70,7 @@ int main()
 
     all_passed &=
         expect(
-            derived == expected,
+            CRYPTO_memcmp(derived.data(), expected.data(), derived.size()) == 0,
             "RFC 5869 Test Case 1 output matches"
         );
 
@@ -93,7 +95,7 @@ int main()
 
     all_passed &=
         expect(
-            different_info_key != derived,
+            CRYPTO_memcmp(different_info_key.data(), derived.data(), derived.size()) != 0,
             "different info produces different derived key"
         );
 
@@ -118,7 +120,7 @@ int main()
 
     all_passed &=
         expect(
-            different_salt_key != derived,
+            CRYPTO_memcmp(different_salt_key.data(), derived.data(), derived.size()) != 0,
             "different salt produces different derived key"
         );
 

@@ -1,8 +1,11 @@
 #include <aegis/crypto/hop_key.hpp>
 
+#include <span>
+
 #include <array>
 #include <cstdint>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace aegis::crypto {
@@ -95,7 +98,10 @@ bool derive_hop_key(
     HopKey candidate{};
 
     if (!hkdf_sha256_derive_key(
-            shared_secret,
+            std::span<const std::uint8_t>{
+                shared_secret.data(),
+                shared_secret.size()
+            },
             salt,
             info,
             candidate
@@ -103,7 +109,7 @@ bool derive_hop_key(
         return false;
     }
 
-    hop_key = candidate;
+    hop_key = std::move(candidate);
     return true;
 }
 

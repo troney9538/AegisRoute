@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <utility>
 
 namespace aegis::crypto {
 namespace {
@@ -86,7 +87,7 @@ bool x25519_generate_key_pair(
         return false;
     }
 
-    key_pair = candidate;
+    key_pair = std::move(candidate);
     return true;
 }
 
@@ -156,7 +157,7 @@ bool x25519_derive_shared_secret(
         return false;
     }
 
-    shared_secret = candidate;
+    shared_secret = std::move(candidate);
     return true;
 }
 
